@@ -519,16 +519,22 @@ static void mix_dump(const char *tag)
 	snd_mixer_close(mx);
 }
 
+/* The stock app never opens the mixer at all: it only opens the PCM and the
+ * codec's boot-default DAPM route already reaches the speaker. Our previous
+ * full mix_route_good() rewrote every playback switch, and although the PCM
+ * stream and writei were perfect (fails=0, rms non-zero) the speaker stayed
+ * silent - one of those route/mux changes killed the output leg. So now: open
+ * the mixer, leave every switch exactly as the codec defaulted them, and only
+ * make sure the two DAC/headphone volume sliders are not sitting at 0. */
 static void audio_mixer_init(void)
 {
+
 	if(mix_open() < 0) return;
 
-	/* Every playback switch is set explicitly in mix_route_good(); do not
-	 * blindly flip controls by name - the per-source "mixer mute: dac"
-	 * switches are source connects and must stay On. */
-	mix_route_good();
+	mx_vol("dac digital volume", 63);
+	mx_vol("head phone volume", 63);
 	snd_mixer_handle_events(g_mx);
-	logf_("mixer: done");
+	logf_("mixer: default route kept, volumes raised only");
 }
 
 /* Stock-identical manual hw_params: open with NO_AUTO_RESAMPLE|NO_SOFTVOL,
