@@ -220,6 +220,18 @@ extern int snd_pcm_hw_params_set_buffer_size_near(snd_pcm_t *pcm, void *p, unsig
 extern int snd_pcm_hw_params(snd_pcm_t *pcm, void *p);
 extern int snd_pcm_prepare(snd_pcm_t *pcm);
 
+/* software params: without committing a sw_params block the static alsa-lib
+ * leaves start_threshold at the default (boundary), so the DMA engine waits
+ * for a full boundary-worth of frames before auto-starting. writei() accepts
+ * the buffer but never wakes the DMA -> "no error, no sound, buffer never
+ * drains". We set a low start_threshold, stop_threshold = buffer, avail_min
+ * = one period, exactly like snd_pcm_set_params() does internally. */
+extern int snd_pcm_sw_params_current(snd_pcm_t *pcm, void *sw);
+extern int snd_pcm_sw_params(snd_pcm_t *pcm, void *sw);
+extern int snd_pcm_sw_params_set_start_threshold(snd_pcm_t *pcm, void *sw, unsigned long v);
+extern int snd_pcm_sw_params_set_stop_threshold(snd_pcm_t *pcm, void *sw, unsigned long v);
+extern int snd_pcm_sw_params_set_avail_min(snd_pcm_t *pcm, void *sw, unsigned long v);
+
 extern long snd_pcm_writei(snd_pcm_t *pcm, const void *buf, unsigned long size);
 extern int snd_pcm_recover(snd_pcm_t *pcm, int err, int silent);
 extern int snd_pcm_drain(snd_pcm_t *pcm);
@@ -542,6 +554,24 @@ static snd_pcm_t *open_stock_pcm(const char *dev, unsigned want, unsigned *got_r
 	if((rc = snd_pcm_hw_params_set_period_size_near(pcm, hw, &per, &dir)) < 0) { logf_("audio: per rc=%d", rc); goto bad; }
 	if((rc = snd_pcm_hw_params_set_buffer_size_near(pcm, hw, &buf)) < 0) { logf_("audio: buf rc=%d", rc); goto bad; }
 	if((rc = snd_pcm_hw_params(pcm, hw)) < 0) { logf_("audio: hw_params rc=%d", rc); goto bad; }
+
+	/* commit software params: low start threshold so the DMA starts on the
+	 * first chunk, stop_threshold at the buffer, avail_min one period. The
+	 * plain hw_params path does not set these otherwise. */
+	{
+		unsigned char swbuf[512] __attribute__((aligned(16)));
+		void *sw = swbuf;
+		unsigned long per_sw = per, buf_sw = buf;
+		if((rc = snd_pcm_sw_params_current(pcm, sw)) < 0) { logf_("audio: sw_current rc=%d", rc); goto bad; }
+		snd_pcm_sw_params_set_start_threshold(pcm, sw, per_sw);
+		snd_pcm_sw_params_set_stop_threshold(pcm, sw, buf_sw);
+		snd_pcm_sw_params_set_avail_min(pcm, sw, per_sw);
+		if((rc = snd_pcm_sw_params(pcm, sw)) < 0) { logf_("audio: sw_params rc=%d", rc); goto bad; }
+	}
+	/* explicit prepare: sw_params commit leaves the stream PREPARED; some old
+	 * vendor codec drivers only arm the DMA on an explicit prepare. */
+	snd_pcm_prepare(pcm);
+
 	if(got_rate) *got_rate = rate;
 	logf_("audio: %s ok rate=%u per=%lu buf=%lu", dev, rate, per, buf);
 	return pcm;
@@ -777,6 +807,16 @@ static snd_pcm_t *pcm_open_stock_r(const char *dev, unsigned want)
 	if((rc = snd_pcm_hw_params_set_period_size_near(pcm, hw, &per, &dir)) < 0) { adump("stk: per rc=%d", rc); goto bad; }
 	if((rc = snd_pcm_hw_params_set_buffer_size_near(pcm, hw, &buf)) < 0) { adump("stk: buf rc=%d", rc); goto bad; }
 	if((rc = snd_pcm_hw_params(pcm, hw)) < 0) { adump("stk: params rc=%d", rc); goto bad; }
+	{
+		unsigned char swbuf[512] __attribute__((aligned(16)));
+		void *sw = swbuf;
+		if(snd_pcm_sw_params_current(pcm, sw) < 0) { adump("stk: sw_current failed"); goto bad; }
+		snd_pcm_sw_params_set_start_threshold(pcm, sw, per);
+		snd_pcm_sw_params_set_stop_threshold(pcm, sw, buf);
+		snd_pcm_sw_params_set_avail_min(pcm, sw, per);
+		if((rc = snd_pcm_sw_params(pcm, sw)) < 0) { adump("stk: sw_params rc=%d", rc); goto bad; }
+		snd_pcm_prepare(pcm);
+	}
 	adump("stk: ok dev=%s rate=%u per=%lu buf=%lu", dev, rate, per, buf);
 	return pcm;
 bad:
