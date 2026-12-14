@@ -2042,6 +2042,16 @@ int main(int argc, char **argv)
 		return rc == 0 ? 0 : 7;
 	}
 
+	/* Read presentation-related cfg BEFORE retro_load_game: the core queries
+	 * env_cb (GET_VARIABLE) during load_game, so palette/view/border must be
+	 * resolved before env_cb is registered, otherwise colorization falls back
+	 * to the static default and menu changes never reach the core. */
+	cfg_str("view", "fit", cfg_view, sizeof(cfg_view));
+	cfg_str("border", "on", cfg_border, sizeof(cfg_border));
+	cfg_str("palette", "disabled", cfg_palette, sizeof(cfg_palette));
+	cfg_view_1to1 = !strcasecmp(cfg_view, "1:1") || !strcasecmp(cfg_view, "11");
+	cfg_border_on = strcasecmp(cfg_border, "off") != 0;
+
 	retro_set_environment(env_cb);
 	retro_set_video_refresh(video_refresh);
 	retro_set_audio_sample(audio_sample);
@@ -2088,11 +2098,6 @@ int main(int argc, char **argv)
 	cfg_scale = cfg_get("scale", 0);
 	cfg_xoff = cfg_get("xoff", -1);
 	cfg_yoff = cfg_get("yoff", -1);
-	cfg_str("view", "fit", cfg_view, sizeof(cfg_view));
-	cfg_str("border", "on", cfg_border, sizeof(cfg_border));
-	cfg_str("palette", "disabled", cfg_palette, sizeof(cfg_palette));
-	cfg_view_1to1 = !strcasecmp(cfg_view, "1:1") || !strcasecmp(cfg_view, "11");
-	cfg_border_on = strcasecmp(cfg_border, "off") != 0;
 	{
 		const char *dot = strrchr(g_rompath, '.');
 		cfg_cgb = dot && !strcasecmp(dot, ".gbc");
