@@ -563,6 +563,7 @@ static snd_pcm_t *open_stock_pcm(const char *dev, unsigned want, unsigned *got_r
 	if((rc = snd_pcm_hw_params_set_buffer_size_near(pcm, hw, &buf)) < 0) { logf_("audio: buf rc=%d", rc); goto bad; }
 	if((rc = snd_pcm_hw_params(pcm, hw)) < 0) { logf_("audio: hw_params rc=%d", rc); goto bad; }
 
+#ifndef STOCK_ALIGN
 	/* commit software params: low start threshold so the DMA starts on the
 	 * first chunk, stop_threshold at the buffer, avail_min one period. The
 	 * plain hw_params path does not set these otherwise. */
@@ -579,6 +580,7 @@ static snd_pcm_t *open_stock_pcm(const char *dev, unsigned want, unsigned *got_r
 	/* explicit prepare: sw_params commit leaves the stream PREPARED; some old
 	 * vendor codec drivers only arm the DMA on an explicit prepare. */
 	snd_pcm_prepare(pcm);
+#endif
 
 	if(got_rate) *got_rate = rate;
 	logf_("audio: %s ok rate=%u per=%lu buf=%lu", dev, rate, per, buf);
@@ -590,7 +592,9 @@ bad:
 
 static void audio_open(unsigned core_rate)
 {
+#ifndef STOCK_ALIGN
 	amp_enable();
+#endif
 	static const char *devs[5];
 	char d0[32], d1[32];
 	static const unsigned rates[] = { 48000, 44100, 32000, 22050, 0 };
@@ -598,6 +602,11 @@ static void audio_open(unsigned core_rate)
 	int di, ri;
 
 	g_audrate = core_rate ? core_rate : 44100;
+#ifdef STOCK_ALIGN
+	/* stock app opens only "default"; do not probe hw:/plughw first. */
+	devs[0] = "default";
+	devs[1] = NULL;
+#else
 	snprintf(d0, sizeof(d0), "hw:%d,0", g_cardidx >= 0 ? g_cardidx : 0);
 	snprintf(d1, sizeof(d1), "hw:%d,0", g_cardidx == 0 ? 1 : 0);
 	devs[0] = d0;
@@ -605,6 +614,7 @@ static void audio_open(unsigned core_rate)
 	devs[2] = "default";
 	devs[3] = "plughw:0,0";
 	devs[4] = NULL;
+#endif
 	g_outrate = 0;
 	for(di = 0; devs[di] && !g_pcm; di++) {
 		for(ri = 0; rates[ri]; ri++) {
