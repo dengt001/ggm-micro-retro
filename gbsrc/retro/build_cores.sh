@@ -18,7 +18,10 @@ build() {
 	$CC $COMMON -DCORE_NAME="\"$name\"" -DCORE_MAX_W=$w -DCORE_MAX_H=$h \
 		-I$incdir -Igbsrc/retro -I$ZL \
 		-c gbsrc/retro/retroapp.c -o out/$dir/zz_host.o
-	$linkcc $LINK out/$dir/*.o $ZLIB $ROOT/build/libasound.a -lm -lpthread $extra -o out/$out
+	# exclude the STOCK_ALIGN probe object built by build_stockalign.sh (it
+	# defines its own main and would clash with zz_host.o here)
+	OBJS=$(ls out/$dir/*.o | grep -v zz_host_stockalign.o)
+	$linkcc $LINK $OBJS $ZLIB $ROOT/build/libasound.a -lm -lpthread $extra -o out/$out
 	ls -l out/$out
 }
 

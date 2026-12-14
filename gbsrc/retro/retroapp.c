@@ -262,6 +262,7 @@ static volatile int g_arun;
 static int16_t g_stage[256 * 2];
 static unsigned g_stage_n;
 static int cfg_audio = 1, cfg_skip, cfg_rate, cfg_fps, cfg_stretch, cfg_vol = 50;
+static int cfg_xoff = -1, cfg_yoff = -1, cfg_scale = 0;
 static size_t audio_batch(const int16_t *d, size_t n);
 static size_t audio_batch_raw(const int16_t *d, size_t n);
 
@@ -1591,6 +1592,10 @@ static void layout(void)
 	}
 	g_dx = (g_xoff >= 0) ? g_xoff : (vw - g_dw) / 2;
 	g_dy = (g_yoff >= 0) ? g_yoff : (vh - g_dh) / 2;
+	if(g_dx < 0) g_dx = 0;
+	if(g_dy < 0) g_dy = 0;
+	if(g_dx + g_dw > vw) g_dx = vw - g_dw;
+	if(g_dy + g_dh > vh) g_dy = vh - g_dh;
 	g_lay_w = (int)g_fw;
 	g_lay_h = (int)g_fh;
 }
@@ -2009,8 +2014,14 @@ int main(int argc, char **argv)
 	cfg_rate = cfg_get("rate", 0);
 	cfg_fps = cfg_get("fps", 0);
 	cfg_stretch = cfg_get("stretch", 0);
+	cfg_scale = cfg_get("scale", 0);
+	cfg_xoff = cfg_get("xoff", -1);
+	cfg_yoff = cfg_get("yoff", -1);
+	if(!g_scale) g_scale = cfg_scale;
+	g_xoff = cfg_xoff;
+	g_yoff = cfg_yoff;
 	keymap_load();
-	logf_("cfg: audio=%d vol=%d rate=%d frameskip=%d fps=%d stretch=%d", cfg_audio, cfg_vol, cfg_rate, cfg_skip, cfg_fps, cfg_stretch);
+	logf_("cfg: audio=%d vol=%d rate=%d frameskip=%d fps=%d stretch=%d scale=%d xoff=%d yoff=%d", cfg_audio, cfg_vol, cfg_rate, cfg_skip, cfg_fps, cfg_stretch, g_scale, g_xoff, g_yoff);
 	logf_("keys: btn1=%d btn2=%d start=%d up=%d down=%d left=%d right=%d dpadmin=%d dpadlr=%d selmode=%d",
 	      g_map[PK_BTN1], g_map[PK_BTN2], g_map[PK_START], g_map[PK_UP], g_map[PK_DOWN],
 	      g_map[PK_LEFT], g_map[PK_RIGHT], g_dpadmin, g_dpdlr, g_selmode);
