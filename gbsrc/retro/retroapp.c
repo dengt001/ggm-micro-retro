@@ -239,6 +239,8 @@ extern long snd_pcm_avail_update(snd_pcm_t *pcm);
 extern int snd_pcm_close(snd_pcm_t *pcm);
 extern const char *snd_strerror(int errnum);
 
+static void amp_enable(void);
+
 #define PCM_PLAYBACK    0
 #define PCM_FMT_S16_LE  2
 #define PCM_ACC_RW_I    3
@@ -588,6 +590,7 @@ bad:
 
 static void audio_open(unsigned core_rate)
 {
+	amp_enable();
 	static const char *devs[5];
 	char d0[32], d1[32];
 	static const unsigned rates[] = { 48000, 44100, 32000, 22050, 0 };
@@ -1447,6 +1450,28 @@ static void sysfs_wr(const char *path, const char *val)
 	if(fd < 0) return;
 	if(write(fd, val, strlen(val)) < 0) { /* ignore */ }
 	close(fd);
+}
+
+/* Speaker amplifier enable line, verified live against the stock app: it
+ * exports GPIO 128 and drives it OUT high. The stock app is the only thing
+ * that raises this pin; without it the codec PCM/DMA runs normally but the
+ * external speaker amplifier stays powered down and no sound comes out.
+ * Other GPIOs the stock app exports (1, 105, 132) are inputs (detect /
+ * interrupt) and must not be touched. */
+static void amp_enable(void)
+{
+	char p[128];
+
+	if(access("/sys/class/gpio/gpio128/direction", F_OK) != 0) {
+		snprintf(p, sizeof(p), "128");
+		sysfs_wr("/sys/class/gpio/export", p);
+		usleep(80000);
+	}
+	snprintf(p, sizeof(p), "/sys/class/gpio/gpio128/direction");
+	sysfs_wr(p, "out");
+	snprintf(p, sizeof(p), "/sys/class/gpio/gpio128/value");
+	sysfs_wr(p, "1");
+	logf_("amp: gpio128 enabled (out high)");
 }
 
 /* Bring the panel up exactly like the stock SEGA app: 12.5kHz backlight PWM
