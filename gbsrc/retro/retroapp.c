@@ -31,6 +31,7 @@
 #include <pthread.h>
 
 #include "libretro.h"
+#include "border_data.h"
 
 #ifndef CORE_NAME
 #define CORE_NAME "CORE"
@@ -263,6 +264,15 @@ static int16_t g_stage[256 * 2];
 static unsigned g_stage_n;
 static int cfg_audio = 1, cfg_skip, cfg_rate, cfg_fps, cfg_stretch, cfg_vol = 50;
 static int cfg_xoff = -1, cfg_yoff = -1, cfg_scale = 0;
+/* view: "fit" keep aspect fit glass (default), "1:1" pixel-perfect centered.
+ * border: "on" draw the DMG/GBC shell bitmap around the 1:1 window, "off" none.
+ * border: "on" draw the DMG/GCC shell bitmap around the 1:1 window, "off" none.
+ * cfg_cgb mirrors the loaded ROM: true for .gbc, false for plain .gb. */
+static int cfg_view_1to1;   /* 1 = 1:1, 0 = fit */
+static int cfg_border_on = 1;
+static int cfg_cgb;
+static char cfg_view[8] = "fit";
+static char cfg_border[8] = "on";
 static size_t audio_batch(const int16_t *d, size_t n);
 static size_t audio_batch_raw(const int16_t *d, size_t n);
 
@@ -1542,6 +1552,46 @@ static int fb_open(void)
  *   - a few lines too tall (<= +16) -> trim overscan instead of squeezing
  *   - wider than the panel (MD 320) -> downscale, averaged in blit()
  */
+/* Paint the DMG/GBC shell bitmap onto the glass before the game picture.
+ * Index 0 in the packed bitmap is transparent (the 160x144 game window); every
+ * other slot maps through that border's 16-color RGB565 palette. Only drawn in
+ * 1:1 mode when border=on. The packed data stores two 4-bit indices per byte:
+ * even pixel low nibble, odd pixel high nibble. */
+static void paint_border(void)
+{
+	const unsigned char *img;
+	const unsigned short *pal;
+	int x, y;
+
+	if(!g_fb) return;
+	if(cfg_cgb) { img = border_gbc; pal = border_gbc_pal; }
+	else        { img = border_dmg; pal = border_dmg_pal; }
+
+	for(y = 0; y < BORDER_H; y++) {
+		if(y >= g_fbh) break;
+		uint32_t *row = (uint32_t *)(g_fb + (size_t)y * g_fbstride);
+		for(x = 0; x < BORDER_W; x++) {
+			unsigned idx;
+			unsigned char pack = img[((size_t)y * BORDER_W + x) >> 1];
+			if(x & 1) idx = pack >> 4;
+			else      idx = pack & 0x0F;
+			if(idx == 0) continue;   /* game window: leave what is there */
+			unsigned short c5 = pal[idx];
+			unsigned r = (c5 >> 11) & 0x1F;
+			unsigned g = (c5 >> 5) & 0x3F;
+			unsigned b = c5 & 0x1F;
+			r = (r << 3) | (r >> 2);
+			g = (g << 2) | (g >> 4);
+			b = (b << 3) | (b >> 2);
+			if(g_fbbpp != 32) {
+				((uint16_t *)row)[x] = (uint16_t)(((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3));
+			} else {
+				row[x] = (r << 16) | (g << 8) | b;
+			}
+		}
+	}
+}
+
 static void layout(void)
 {
 	int sw = (int)g_fw, sh = (int)g_fh, i;
@@ -1612,7 +1662,14 @@ static void blit(void)
 {
 	int y, x, xx, yy;
 	uint32_t *row;
+	static int border_painted;
 	if(!g_fb || !g_have_frame) return;
+	/* The shell bitmap sits outside the game rectangle and blit() never
+	 * touches those pixels, so paint it once after the layout is settled. */
+	if(cfg_view_1to1 && cfg_border_on && !border_painted) {
+		paint_border();
+		border_painted = 1;
+	}
 	for(y = 0; y < g_dh; y++) {
 		int dy = g_dy + y;
 		int y0 = g_sy0[y], y1 = g_sy1[y];
@@ -1917,6 +1974,9 @@ int main(int argc, char **argv)
 		else if(!strcmp(argv[i], "--fakefb")) g_fake = 1;
 		else if(!strcmp(argv[i], "--shot") && i + 1 < argc) shot = argv[++i];
 		else if(!strcmp(argv[i], "--pattern") && i + 1 < argc) pat = argv[++i];
+		else if(!strcmp(argv[i], "--border")) cfg_border_on = 1;
+		else if(!strcmp(argv[i], "--noborder")) cfg_border_on = 0;
+		else if(!strcmp(argv[i], "--cgb")) cfg_cgb = 1;
 		else if(!strcmp(argv[i], "--mixdump") || !strcmp(argv[i], "--mixroute") || !strcmp(argv[i], "--mixroute-tone") || !strcmp(argv[i], "--regdump")) { cli_mode = argv[i]; }
 		else if(!strcmp(argv[i], "--sysdir") && i + 1 < argc) {
 			snprintf(g_sysdir, sizeof(g_sysdir), "%s", argv[++i]);
@@ -1960,6 +2020,7 @@ int main(int argc, char **argv)
 			return 2;
 		}
 		g_fake = 1;
+		if(g_scale > 0) cfg_view_1to1 = 1;   /* headless pattern self-test */
 		if(fb_open() != 0) { fprintf(stderr, "panel buffer failed\n"); return 8; }
 		pattern_fill(pw, ph);
 		layout();
@@ -2017,11 +2078,24 @@ int main(int argc, char **argv)
 	cfg_scale = cfg_get("scale", 0);
 	cfg_xoff = cfg_get("xoff", -1);
 	cfg_yoff = cfg_get("yoff", -1);
-	if(!g_scale) g_scale = cfg_scale;
+	cfg_str("view", "fit", cfg_view, sizeof(cfg_view));
+	cfg_str("border", "on", cfg_border, sizeof(cfg_border));
+	cfg_view_1to1 = !strcasecmp(cfg_view, "1:1") || !strcasecmp(cfg_view, "11");
+	cfg_border_on = strcasecmp(cfg_border, "off") != 0;
+	{
+		const char *dot = strrchr(g_rompath, '.');
+		cfg_cgb = dot && !strcasecmp(dot, ".gbc");
+	}
+	/* an explicit --scale CLI still overrides the view config */
+	if(!g_scale) {
+		g_scale = cfg_view_1to1 ? 100 : cfg_scale;
+	}
 	g_xoff = cfg_xoff;
 	g_yoff = cfg_yoff;
 	keymap_load();
-	logf_("cfg: audio=%d vol=%d rate=%d frameskip=%d fps=%d stretch=%d scale=%d xoff=%d yoff=%d", cfg_audio, cfg_vol, cfg_rate, cfg_skip, cfg_fps, cfg_stretch, g_scale, g_xoff, g_yoff);
+	logf_("cfg: audio=%d vol=%d rate=%d frameskip=%d fps=%d stretch=%d view=%s scale=%d border=%s cgb=%d xoff=%d yoff=%d",
+	      cfg_audio, cfg_vol, cfg_rate, cfg_skip, cfg_fps, cfg_stretch, cfg_view,
+	      g_scale, cfg_border, cfg_cgb, g_xoff, g_yoff);
 	logf_("keys: btn1=%d btn2=%d start=%d up=%d down=%d left=%d right=%d dpadmin=%d dpadlr=%d selmode=%d",
 	      g_map[PK_BTN1], g_map[PK_BTN2], g_map[PK_START], g_map[PK_UP], g_map[PK_DOWN],
 	      g_map[PK_LEFT], g_map[PK_RIGHT], g_dpadmin, g_dpdlr, g_selmode);

@@ -44,3 +44,9 @@ int snd_mixer_selem_set_playback_volume_all(void *e, long v) { (void)e;(void)v; 
 int snd_mixer_selem_get_playback_switch(void *e, int ch, int *v) { (void)e;(void)ch; if(v)*v=0; return 0; }
 int snd_mixer_selem_set_playback_switch_all(void *e, int v) { (void)e;(void)v; return 0; }
 int snd_mixer_handle_events(void *m) { (void)m; return 0; }
+
+int snd_pcm_sw_params_current(void *pcm, void *sw) { (void)pcm;(void)sw; return 0; }
+int snd_pcm_sw_params(void *pcm, void *sw) { (void)pcm;(void)sw; return 0; }
+int snd_pcm_sw_params_set_start_threshold(void *pcm, void *sw, unsigned long v) { (void)pcm;(void)sw;(void)v; return 0; }
+int snd_pcm_sw_params_set_stop_threshold(void *pcm, void *sw, unsigned long v) { (void)pcm;(void)sw;(void)v; return 0; }
+int snd_pcm_sw_params_set_avail_min(void *pcm, void *sw, unsigned long v) { (void)pcm;(void)sw;(void)v; return 0; }

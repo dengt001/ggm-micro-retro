@@ -166,6 +166,26 @@ struct ent {
 static struct ent g_ent[MAXENT];
 static int g_nent;
 static int g_sel, g_top;
+
+/* ---------- settings page ----------
+ * Visual config stored back into retro.cfg so the cores read it; nothing here
+ * is hardcoded in a binary. Each setting is one row: a key, a label, and a
+ * fixed list of values. Left/right (or A) cycles the value, START/B goes back. */
+struct setting {
+	const char *key;       /* retro.cfg key */
+	const char *label;
+	const char **vals;     /* NULL-terminated option list */
+	int n;
+};
+static const char *view_vals[3]  = { "fit", "1:1", NULL };
+static const char *border_vals[3] = { "on", "off", NULL };
+static struct setting g_settings[] = {
+	{ "view",   "SCREEN", view_vals,   2 },
+	{ "border", "BORDER",  border_vals, 2 },
+};
+#define NSETTING (sizeof(g_settings) / sizeof(g_settings[0]))
+static int g_set_sel;      /* selected setting row */
+static int g_in_settings;  /* 1 = settings page open, 0 = game list */
 static int g_lastkey;          /* last evdev code seen, shown on screen for 2 s */
 static double g_lastkey_t;
 /* on the handheld nande is mounted at /mnt/UDISK/system; in the FEL
@@ -562,6 +582,16 @@ static void scan(void)
 			qsort(&g_ent[first], (size_t)(g_nent - first), sizeof(g_ent[0]), cmp_ent);
 	}
 
+	/* visual config page: screen mode / border, written back to retro.cfg */
+	if(g_nent < MAXENT - 2) {
+		memset(&g_ent[g_nent], 0, sizeof(g_ent[0]));
+		g_ent[g_nent].core = -3;
+		snprintf(g_ent[g_nent].tag, 4, "SET");
+		g_ent[g_nent].color = 0xE0B040;
+		snprintf(g_ent[g_nent].name, sizeof(g_ent[g_nent].name), "SETTINGS");
+		g_nent++;
+	}
+
 	/* the stock SEGA player stays reachable, then a reboot entry */
 	if(g_nent < MAXENT - 1) {
 		memset(&g_ent[g_nent], 0, sizeof(g_ent[0]));
@@ -823,6 +853,75 @@ static void cfg_write_str(const char *key, const char *val)
 	rename(tmp, path);
 }
 
+/* index of the setting's current value in its option list; default 0 */
+static int setting_index(struct setting *s)
+{
+	char cur[16];
+	int i;
+	cfg_read_str(s->key, cur, sizeof(cur));
+	for(i = 0; i < s->n; i++)
+		if(!strcasecmp(cur, s->vals[i])) return i;
+	return 0;
+}
+
+static void setting_cycle(struct setting *s, int dir)
+{
+	int i = setting_index(s);
+	i = (i + dir + s->n) % s->n;
+	cfg_write_str(s->key, s->vals[i]);
+	klog("setting %s=%s", s->key, s->vals[i]);
+}
+
+static void draw_settings(void)
+{
+	int i, y;
+
+	clear(0x000000);
+	fill(0, 0, UI_W, HEAD_H, 0x121B2E);
+	fill(0, HEAD_H - 1, UI_W, 1, 0x36456B);
+	text(4, 4, "SETTINGS", 0xFFFFFF, 1);
+	text(UI_W - 4 - text_w("A/B BACK", 1), 4, "A/B BACK", 0x9FB4D8, 1);
+
+	for(i = 0; i < NSETTING; i++) {
+		struct setting *s = &g_settings[i];
+		char cur[16], line[40];
+		int sel = (i == g_set_sel);
+		y = LIST_Y + i * ROW_H;
+		if(sel) {
+			fill(0, y, UI_W, ROW_H, 0x2A4E8C);
+			fill(0, y, 3, ROW_H, 0xE0B040);
+		}
+		text(6, y + 2, s->label, sel ? 0xFFFFFF : 0xBFC8D8, 1);
+		cfg_read_str(s->key, cur, sizeof(cur));
+		if(!cur[0]) snprintf(cur, sizeof(cur), "%s", s->vals[0]);
+		snprintf(line, sizeof(line), "< %s >", cur);
+		text(UI_W - 6 - text_w(line, 1), y + 2, line, sel ? 0xE0B040 : 0x9FB4D8, 1);
+	}
+
+	fill(0, FOOT_Y, UI_W, 1, 0x36456B);
+	text(4, FOOT_Y + 2, "UP/DN SELECT  L/R CHANGE", 0x8A97AD, 1);
+	fb_flush();
+}
+
+/* handle one press edge on the settings page; returns 1 to go back to list */
+static int settings_key(int code)
+{
+	if(nav_up(code)) {
+		if(g_set_sel > 0) g_set_sel--;
+		draw_settings();
+		return 0;
+	}
+	if(nav_down(code)) {
+		if(g_set_sel < NSETTING - 1) g_set_sel++;
+		draw_settings();
+		return 0;
+	}
+	if(nav_left(code))  { setting_cycle(&g_settings[g_set_sel], -1); draw_settings(); return 0; }
+	if(nav_right(code)) { setting_cycle(&g_settings[g_set_sel],  1); draw_settings(); return 0; }
+	if(is_a(code) || is_start(code) || is_b(code)) { g_in_settings = 0; draw(); return 1; }
+	return 0;
+}
+
 /* ---------- launch ---------- */
 /* ---------- one-shot d-pad calibration ----------
  * The panel's d-pad has been reported both ways during this project and every
@@ -1002,20 +1101,28 @@ static int run_entry(int idx)
 int main(int argc, char **argv)
 {
 	const char *shot = NULL, *fbshot = NULL;
-	int list = 0, i, want_sel = 0;
+	int list = 0, i, want_sel = 0, want_settings = 0, set_idx = -1, set_dir = 0;
 
 	for(i = 1; i < argc; i++) {
 		if(!strcmp(argv[i], "--fakefb")) g_fake = 1;
 		else if(!strcmp(argv[i], "--shot") && i + 1 < argc) { shot = argv[++i]; g_fake = 1; }
+		else if(!strcmp(argv[i], "--settings")) want_settings = 1;
 		else if(!strcmp(argv[i], "--list")) list = 1;
 		else if(!strcmp(argv[i], "--fbshot") && i + 1 < argc) { fbshot = argv[++i]; }
 		else if(!strcmp(argv[i], "--root") && i + 1 < argc) { snprintf(g_root, sizeof(g_root), "%s", argv[++i]); }
 		else if(!strcmp(argv[i], "--index") && i + 1 < argc) want_sel = atoi(argv[++i]);
+		else if(!strcmp(argv[i], "--set") && i + 2 < argc) { set_idx = atoi(argv[++i]); set_dir = atoi(argv[++i]); }
 	}
 
 	snprintf(g_diagroot, sizeof(g_diagroot), "%s", g_root);
 	scan();
 	if(want_sel > 0 && want_sel < g_nent) g_sel = want_sel;
+
+	if(set_idx >= 0 && set_idx < NSETTING) {
+		setting_cycle(&g_settings[set_idx], set_dir);
+		printf("set %s=%s\n", g_settings[set_idx].key, g_settings[set_idx].vals[setting_index(&g_settings[set_idx])]);
+		return 0;
+	}
 
 	if(list) {
 		for(i = 0; i < g_nent; i++)
@@ -1036,6 +1143,8 @@ int main(int argc, char **argv)
 	diag("fb %dx%d stride=%d bpp=%d pages=%d", g_fbw, g_fbh, g_fbstride, g_fbbpp, g_fbpages);
 	draw();
 	diag("first draw done, firstboot=%d", first_boot_pending());
+
+	if(want_settings) { g_in_settings = 1; g_set_sel = 0; draw_settings(); }
 
 	if(shot || fbshot) {
 		FILE *o = fopen(shot ? shot : fbshot, "wb");
@@ -1151,6 +1260,10 @@ int main(int argc, char **argv)
 					klog("dn   %d", i);
 					khold[i] = now;
 					krep[i] = now;
+					if(g_in_settings) {
+						settings_key(i);
+						continue;
+					}
 					if(nav_up(i)) {
 						if(g_sel > 0) { g_sel--; redraw = 1; }
 					} else if(nav_down(i)) {
@@ -1160,13 +1273,19 @@ int main(int argc, char **argv)
 					} else if(nav_right(i)) {
 						g_sel += ROWS; if(g_sel > g_nent - 1) g_sel = g_nent - 1; redraw = 1;
 					} else if(is_start(i) || is_a(i) || is_b(i)) {
-						if(g_ent[g_sel].core <= -2) { sync(); reboot(RB_AUTOBOOT); }
-						run_entry(g_sel);
-						/* the game swallowed whatever was still down: resync */
-						keys_poll();
-						for(int j = 0; j < 512; j++) g_kprev[j] = g_kst[j];
-						for(int j = 0; j < 512; j++) khold[j] = now_ms();
-						redraw = 1;
+						if(g_ent[g_sel].core == -3) {
+							g_in_settings = 1;
+							g_set_sel = 0;
+							draw_settings();
+						} else if(g_ent[g_sel].core <= -2) { sync(); reboot(RB_AUTOBOOT); }
+						else {
+							run_entry(g_sel);
+							/* the game swallowed whatever was still down: resync */
+							keys_poll();
+							for(int j = 0; j < 512; j++) g_kprev[j] = g_kst[j];
+							for(int j = 0; j < 512; j++) khold[j] = now_ms();
+							redraw = 1;
+						}
 					}
 				} else if(!g_kst[i] && g_kprev[i]) {   /* release edge */
 					g_kprev[i] = 0;
@@ -1175,7 +1294,7 @@ int main(int argc, char **argv)
 			}
 
 			/* optional slow repeat for a held direction */
-			for(i = 0; i < 512; i++) {
+			if(!g_in_settings) for(i = 0; i < 512; i++) {
 				if(!known_code(i)) continue;
 				if(!mrep) break;
 				if(!g_kst[i] || now - khold[i] < 900.0 || now - krep[i] < 300.0) continue;
@@ -1188,7 +1307,7 @@ int main(int argc, char **argv)
 			}
 
 			/* START + button 2 + up, held ~2 s: leave the menu for the stock app */
-			if(g_kst[BTN_START] && g_kst[BTN_TR] &&
+			if(!g_in_settings && g_kst[BTN_START] && g_kst[BTN_TR] &&
 			   (g_dpadmin ? g_kst[KEY_DOWN] : g_kst[KEY_UP])) {
 				if(++combo > 100) { sync(); return 0; }
 			} else combo = 0;
