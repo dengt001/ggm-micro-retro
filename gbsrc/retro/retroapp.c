@@ -271,6 +271,10 @@ static int cfg_xoff = -1, cfg_yoff = -1, cfg_scale = 0;
 static int cfg_view_1to1;   /* 1 = 1:1, 0 = fit */
 static int cfg_border_on = 1;
 static int cfg_cgb;
+/* gb colorization: disabled (grayscale) / GBC (default green) / auto
+ * (per-title GBC/SGB palette) / internal (built-in internal palette).
+ * Native CGB ROMs are colored by the core regardless of this setting. */
+static char cfg_palette[16] = "disabled";
 static char cfg_view[8] = "fit";
 static char cfg_border[8] = "on";
 static size_t audio_batch(const int16_t *d, size_t n);
@@ -1395,8 +1399,14 @@ static bool env_cb(unsigned cmd, void *data)
 		*(bool *)data = true;
 		return true;
 	case RETRO_ENVIRONMENT_GET_VARIABLE:
-		if(data) ((struct retro_variable *)data)->value = NULL;
-		return false;
+		if(data) {
+			const char *key = ((struct retro_variable *)data)->key;
+			if(key && !strcasecmp(key, "gambatte_gb_colorization"))
+				((struct retro_variable *)data)->value = cfg_palette;
+			else
+				((struct retro_variable *)data)->value = NULL;
+		}
+		return true;
 	case RETRO_ENVIRONMENT_GET_VARIABLE_UPDATE:
 		*(bool *)data = false;
 		return true;
@@ -2080,6 +2090,7 @@ int main(int argc, char **argv)
 	cfg_yoff = cfg_get("yoff", -1);
 	cfg_str("view", "fit", cfg_view, sizeof(cfg_view));
 	cfg_str("border", "on", cfg_border, sizeof(cfg_border));
+	cfg_str("palette", "disabled", cfg_palette, sizeof(cfg_palette));
 	cfg_view_1to1 = !strcasecmp(cfg_view, "1:1") || !strcasecmp(cfg_view, "11");
 	cfg_border_on = strcasecmp(cfg_border, "off") != 0;
 	{
@@ -2093,9 +2104,9 @@ int main(int argc, char **argv)
 	g_xoff = cfg_xoff;
 	g_yoff = cfg_yoff;
 	keymap_load();
-	logf_("cfg: audio=%d vol=%d rate=%d frameskip=%d fps=%d stretch=%d view=%s scale=%d border=%s cgb=%d xoff=%d yoff=%d",
+	logf_("cfg: audio=%d vol=%d rate=%d frameskip=%d fps=%d stretch=%d view=%s scale=%d border=%s cgb=%d palette=%s xoff=%d yoff=%d",
 	      cfg_audio, cfg_vol, cfg_rate, cfg_skip, cfg_fps, cfg_stretch, cfg_view,
-	      g_scale, cfg_border, cfg_cgb, g_xoff, g_yoff);
+	      g_scale, cfg_border, cfg_cgb, cfg_palette, g_xoff, g_yoff);
 	logf_("keys: btn1=%d btn2=%d start=%d up=%d down=%d left=%d right=%d dpadmin=%d dpadlr=%d selmode=%d",
 	      g_map[PK_BTN1], g_map[PK_BTN2], g_map[PK_START], g_map[PK_UP], g_map[PK_DOWN],
 	      g_map[PK_LEFT], g_map[PK_RIGHT], g_dpadmin, g_dpdlr, g_selmode);

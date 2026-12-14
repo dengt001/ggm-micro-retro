@@ -179,9 +179,11 @@ struct setting {
 };
 static const char *view_vals[3]  = { "fit", "1:1", NULL };
 static const char *border_vals[3] = { "on", "off", NULL };
+static const char *pal_vals[5]   = { "disabled", "GBC", "auto", "internal", NULL };
 static struct setting g_settings[] = {
-	{ "view",   "SCREEN", view_vals,   2 },
-	{ "border", "BORDER",  border_vals, 2 },
+	{ "view",    "SCREEN", view_vals,   2 },
+	{ "border",  "BORDER",  border_vals, 2 },
+	{ "palette", "PALETTE", pal_vals,    4 },
 };
 #define NSETTING (sizeof(g_settings) / sizeof(g_settings[0]))
 static int g_set_sel;      /* selected setting row */
@@ -872,6 +874,17 @@ static void setting_cycle(struct setting *s, int dir)
 	klog("setting %s=%s", s->key, s->vals[i]);
 }
 
+/* short display label for a palette config value; stored value stays the
+ * core-internal token, only the on-screen text is remapped. */
+static const char *pal_label(const char *v)
+{
+	if(!strcasecmp(v, "disabled")) return "GRAY";
+	if(!strcasecmp(v, "GBC"))      return "GREEN";
+	if(!strcasecmp(v, "auto"))     return "AUTO";
+	if(!strcasecmp(v, "internal")) return "CUSTOM";
+	return v;
+}
+
 static void draw_settings(void)
 {
 	int i, y;
@@ -894,6 +907,7 @@ static void draw_settings(void)
 		text(6, y + 2, s->label, sel ? 0xFFFFFF : 0xBFC8D8, 1);
 		cfg_read_str(s->key, cur, sizeof(cur));
 		if(!cur[0]) snprintf(cur, sizeof(cur), "%s", s->vals[0]);
+		if(!strcmp(s->key, "palette")) snprintf(cur, sizeof(cur), "%s", pal_label(cur));
 		snprintf(line, sizeof(line), "< %s >", cur);
 		text(UI_W - 6 - text_w(line, 1), y + 2, line, sel ? 0xE0B040 : 0x9FB4D8, 1);
 	}
