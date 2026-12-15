@@ -651,8 +651,17 @@ static void audio_open(unsigned core_rate)
 		logf_("audio: thread failed, writing inline");
 		g_arun = 0;
 	}
+#if defined(STOCK_NOMIX)
+	/* v2 stock path: never open the mixer at all. The stock firmware app
+	 * only opens the PCM device and leaves codec power/routing at kernel
+	 * defaults; opening a mixer control element from a second client was
+	 * the last untested app-side variable (NOMIX env cannot be passed
+	 * because the boot wrapper execs us with envp=NULL). */
+	logf_("audio: mixer init compiled out (STOCK_NOMIX)");
+#else
 	if(!getenv("NOMIX")) audio_mixer_init();
 	else logf_("audio: mixer init skipped (NOMIX)");
+#endif
 }
 
 static void beep(unsigned hz, int ms)
