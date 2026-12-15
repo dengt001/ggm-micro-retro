@@ -1240,8 +1240,22 @@ enum { PK_BTN1, PK_BTN2, PK_START, PK_UP, PK_DOWN, PK_LEFT, PK_RIGHT, PK_COUNT }
  * round - can be fixed by editing a text file instead of reflashing a core. */
 static int g_map[PK_COUNT] = { EV_A, EV_B, EV_START, EV_UP, EV_DOWN, EV_LEFT, EV_RIGHT };
 static int g_dpadmin, g_dpdlr;   /* the two d-pad axes can be flipped separately */
-/* 0 = hold 1+2, 1 = hold START, 2 = no synth SELECT, 3 = START + d-pad held */
+/* 0 = hold 1+2, 1 = hold START, 2 = no synth SELECT, 3 = START + d-pad held,
+ * 4 = short configurable chord (default START+LEFT) with anchor suppression */
 static int g_selmode = 3;
+
+/* select=CHORD settings. g_chord[] holds up to SEL_CHORD_MAX groups, each a
+ * bitmask of physical PK_* keys; '|' separates groups and '+' joins keys.
+ * The chord is START-anchored: START is held back for g_chordwin frames while
+ * the group is decided so a plain START press does not open a menu first. */
+#define SEL_CHORD_MAX 4
+static uint16_t g_chord[SEL_CHORD_MAX];
+static int g_nchord;
+static int g_chordwin = 5;        /* decision window in core frames (~83ms) */
+static int g_chordswallow = 1;    /* mute chord member keys while deciding */
+static int g_chordsend = 0;       /* 0 = SELECT only, 1 = also send START */
+
+static void chord_parse(const char *s);  /* defined below keymap_load */
 
 static int retro_name_to_id(const char *s)
 {
@@ -1278,7 +1292,7 @@ static int evcode_to_pk(int code)
 
 static void keymap_load(void)
 {
-	char v[32];
+	char v[32], cb[128], sv[24];
 	int id, tmp;
 
 	cfg_str("btn1", "A", v, sizeof(v));
@@ -1291,8 +1305,18 @@ static void keymap_load(void)
 	if(!strcasecmp(v, "START")) g_selmode = 1;
 	else if(!strcasecmp(v, "STARTDIR") || !strcasecmp(v, "START+DIR")) g_selmode = 3;
 	else if(!strcasecmp(v, "BOTH") || !strcasecmp(v, "AB")) g_selmode = 0;
+	else if(!strcasecmp(v, "CHORD") || !strcasecmp(v, "COMBO")) g_selmode = 4;
 	else if(!strcasecmp(v, "NONE") || !strcasecmp(v, "OFF")) g_selmode = 2;
 	else g_selmode = 3;
+
+	/* CHORD mode parameters (also parsed harmlessly in other modes) */
+	cfg_str("selectcombo", "START+LEFT", cb, sizeof(cb));
+	chord_parse(cb);
+	g_chordwin = cfg_get("selectwindow", 5);
+	if(g_chordwin < 0 || g_chordwin > 60) g_chordwin = 5;
+	g_chordswallow = cfg_get("selectswallow", 1) ? 1 : 0;
+	cfg_str("selectsend", "select", sv, sizeof(sv));
+	g_chordsend = (!strcasecmp(sv, "startselect") || !strcasecmp(sv, "start+select")) ? 1 : 0;
 	cfg_str("dpad", "normal", v, sizeof(v));
 	g_dpadmin = !strcasecmp(v, "invert") ? 1 : cfg_get("dpadmin", 0);
 	cfg_str("dpadlr", "normal", v, sizeof(v));
@@ -1302,6 +1326,52 @@ static void keymap_load(void)
 	}
 	if(g_dpdlr) {
 		tmp = g_map[PK_LEFT]; g_map[PK_LEFT] = g_map[PK_RIGHT]; g_map[PK_RIGHT] = tmp;
+	}
+}
+
+/* Physical button name -> PK_* bit, for chord configuration. Directions and
+ * START use their libretro-ish names; face buttons accept 1/2 and A/B where A
+ * means physical button 1 and B physical button 2 (panel labels, not the
+ * remapped libretro target). */
+static int pk_name_bit(const char *s)
+{
+	if(!strcasecmp(s, "START")) return 1 << PK_START;
+	if(!strcasecmp(s, "UP"))    return 1 << PK_UP;
+	if(!strcasecmp(s, "DOWN"))  return 1 << PK_DOWN;
+	if(!strcasecmp(s, "LEFT"))  return 1 << PK_LEFT;
+	if(!strcasecmp(s, "RIGHT")) return 1 << PK_RIGHT;
+	if(!strcasecmp(s, "1") || !strcasecmp(s, "BTN1") || !strcasecmp(s, "A"))
+		return 1 << PK_BTN1;
+	if(!strcasecmp(s, "2") || !strcasecmp(s, "BTN2") || !strcasecmp(s, "B"))
+		return 1 << PK_BTN2;
+	return 0;
+}
+
+/* Parse "START+LEFT|START+RIGHT" into g_chord groups. Allocation-free. */
+static void chord_parse(const char *s)
+{
+	g_nchord = 0;
+	if(!s) return;
+	for(;;) {
+		char name[24];
+		int n = 0, bit;
+		uint16_t mask = 0;
+		while(*s) {
+			while(*s == ' ' || *s == '\t') s++;
+			n = 0;
+			while(*s && *s != '+' && *s != '|' && n < (int)sizeof(name) - 1)
+				name[n++] = *s++;
+			while(n > 0 && (name[n-1] == ' ' || name[n-1] == '\t')) n--;
+			name[n] = 0;
+			bit = n ? pk_name_bit(name) : 0;
+			if(bit) mask |= (uint16_t)bit;
+			if(*s == '+') { s++; continue; }
+			break; /* reached '|' or end of string */
+		}
+		if(mask && g_nchord < SEL_CHORD_MAX)
+			g_chord[g_nchord++] = mask;
+		if(!*s) break;
+		s++; /* skip '|' */
 	}
 }
 
@@ -1436,6 +1506,72 @@ static int bitmap_driven(int i)
 	return g_kseen0[i] && g_kseen1[i];
 }
 
+/* Mode 4: short START-anchored chord SELECT. Runs after g_pk/g_joy rebuild.
+ * START is muted during a short decision window so a chord does not first open
+ * the game's START menu; if a configured group completes we emit SELECT, and
+ * optionally START too (some games save on START+SELECT, e.g. Oracle Zelda).
+ * A quick START tap without a chord is replayed as a short pulse on release.
+ * Non-START members are muted only while START is held in the window, so normal
+ * d-pad/face play outside a chord adds no latency. */
+static void select_chord_frame(void)
+{
+	static int anchor_down, timer, did_fire, expired, pulse;
+	int start = (g_pk & (1u << PK_START)) ? 1 : 0;
+	uint16_t extra = 0, mute;
+	int i, b, chord_now = 0;
+
+	if(g_nchord <= 0) return;
+	for(i = 0; i < g_nchord; i++)
+		extra |= g_chord[i];
+	extra &= (uint16_t)~(1u << PK_START);
+
+	if(pulse > 0) {
+		b = g_map[PK_START];
+		if(b >= 0) g_joy |= (uint16_t)(1u << b);
+		pulse--;
+	}
+
+	if(!start) {
+		if(anchor_down && g_chordswallow && !did_fire && !expired &&
+		   timer <= g_chordwin && pulse == 0)
+			pulse = 3;
+		anchor_down = 0; timer = 0; did_fire = 0; expired = 0;
+		return;
+	}
+
+	if(!anchor_down) {
+		anchor_down = 1; timer = 0; did_fire = 0; expired = 0; pulse = 0;
+	}
+	timer++;
+
+	for(i = 0; i < g_nchord; i++) {
+		if((g_pk & g_chord[i]) == g_chord[i]) { chord_now = 1; break; }
+	}
+
+	if(!expired && chord_now)
+		did_fire = 1;
+	if(timer >= g_chordwin && !did_fire && !chord_now)
+		expired = 1;
+
+	if(g_chordswallow && !expired) {
+		mute = (uint16_t)((1u << PK_START) | extra);
+		for(i = 0; i < PK_COUNT; i++) {
+			if(mute & (1u << i)) {
+				b = g_map[i];
+				if(b >= 0) g_joy &= (uint16_t)~(1u << b);
+			}
+		}
+	}
+
+	if(did_fire && chord_now) {
+		g_joy |= (uint16_t)(1u << EV_SELECT);
+		if(g_chordsend == 1) {
+			b = g_map[PK_START];
+			if(b >= 0) g_joy |= (uint16_t)(1u << b);
+		}
+	}
+}
+
 static void input_poll_cb(void)
 {
 	static unsigned char raw[KSCAN];
@@ -1511,13 +1647,11 @@ static void input_poll_cb(void)
 		bit = g_map[pk];
 		if(bit >= 0) g_joy |= (uint16_t)(1u << bit);
 	}
-	/* There is no SELECT key on this handheld, so synthesize one. A *hold* is
-	 * required (30 frames ~ 0.5 s): a quick tap of both face buttons must stay
-	 * a plain A+B, or every game that presses them together sees a phantom
-	 * SELECT. select=BOTH / START / STARTDIR / NONE in retro.cfg.
-	 * STARTDIR: hold START together with any d-pad direction - this avoids the
-	 * common A+B press and leaves plain START as the game START button. */
-	{
+	/* SELECT synthesis. Mode 4 is the short configurable chord state machine;
+	 * the legacy hold modes remain for select=BOTH/START/STARTDIR. */
+	if(g_selmode == 4) {
+		select_chord_frame();
+	} else {
 		static int sel_hold;
 		int want = 0;
 		if(g_selmode == 1)
