@@ -273,7 +273,7 @@ static int cfg_wheel = 1;          /* poll tp_adc wheel */
 static int cfg_adc_inv = 0;        /* 1 = ADC value grows as volume decreases */
 static int cfg_adc_min = 200;      /* ADC window floor (stock maps from ~200) */
 static int cfg_adc_max = 4000;     /* ADC window ceiling (12-bit full scale) */
-static int cfg_boost_pct = 250;    /* max digital gain in percent (250=2.5x) */
+static int cfg_boost_pct = 300;    /* max digital gain in percent (300=3x) */
 static char cfg_adc_path[128] = "/sys/devices/soc/1c24800.tp_adc/value";
 static volatile int g_sw_gain_q8 = 256;  /* target gain, Q8 (256 = unity) */
 static pthread_t g_wthr;
@@ -367,6 +367,7 @@ static void *wheel_thread(void *arg)
 {
 	int lo = cfg_adc_min, hi = cfg_adc_max;
 	int bad_logged = 0, tick = 0;
+	int seen = 0, obs_min = 0, obs_max = 0;
 	(void)arg;
 	if(hi < lo) { int t = lo; lo = hi; hi = t; }
 
@@ -382,20 +383,23 @@ static void *wheel_thread(void *arg)
 			}
 			break;
 		}
+		if(!seen) { obs_min = obs_max = raw; seen = 1; }
+		else { if(raw < obs_min) obs_min = raw; if(raw > obs_max) obs_max = raw; }
 		if(hi > lo) {
 			float x = (float)(raw - lo) / (float)(hi - lo);
-			float curve, maxg;
+			float maxg;
 			int gq;
 			if(x < 0) x = 0; else if(x > 1) x = 1;
 			if(cfg_adc_inv) x = 1.0f - x;
-			/* perceptual taper: fine control at the low end */
-			curve = x * x;
+			/* Linear taper, matching the stock app's mapping (the earlier x^2
+			 * curve collapsed gain through the middle of the travel). */
 			maxg = cfg_boost_pct / 100.0f;
-			gq = (int)(256.0f * maxg * curve);
+			gq = (int)(256.0f * maxg * x);
 			if(gq < 0) gq = 0;
 			g_sw_gain_q8 = gq;
 			if((tick++ % 8) == 0)
-				logf_("wheel: raw=%d x=%.2f gq=%d", raw, x, gq);
+				logf_("wheel: raw=%d x=%.2f gq=%d obs=%d..%d",
+				      raw, x, gq, obs_min, obs_max);
 		}
 		usleep(120000);
 	}
@@ -2216,7 +2220,7 @@ int main(int argc, char **argv)
 	cfg_adc_inv = cfg_get("adcinv", 0);
 	cfg_adc_min = cfg_get("adcmin", 200);
 	cfg_adc_max = cfg_get("adcmax", 4000);
-	cfg_boost_pct = cfg_get("boost", 250);
+	cfg_boost_pct = cfg_get("boost", 300);
 	if(cfg_boost_pct < 100) cfg_boost_pct = 100;
 	if(cfg_boost_pct > 600) cfg_boost_pct = 600;
 	cfg_str("adcpath", "/sys/devices/soc/1c24800.tp_adc/value",
