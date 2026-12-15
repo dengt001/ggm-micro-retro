@@ -2,6 +2,14 @@
 
 本项目变更按里程碑组织；设备二进制哈希、写前备份与真机结论以 `docs/当前状态-STATUS.md` 为准。
 
+## 文档更新 — 2026-12-15（master `7a7834c`，仓库转公开）
+
+- 仓库 `dengt001/ggm-micro-retro` 由私有转为 **PUBLIC**；`v0.9.0` Release 与资产保持不变。
+- README 增加自研菜单 framebuffer 界面预览（`docs/images/`）。
+- 新增 `docs/CONFIGURATION.md`：物理键位、SELECT 合成手势、退出组合与全部 `retro.cfg` 配置项。
+- 修复 `.gitignore` 的 `*.md` 规则（原意是忽略 Mega Drive ROM，却同时忽略 Markdown），根 README/CHANGELOG 此前未进入版本库，本次补入。
+- 明确 SELECT 现状：合成机制已实现（`STARTDIR/START/BOTH`），但设备配置为 `select=NONE` 而关闭；机内可视化配置仍为待办 #13。
+
 ## v0.9.0 — 2026-12-15：GB/GBC 声音闭环 + WSL 本地化（里程碑）
 
 ### 声音与音量滚轮（真机验收通过）
