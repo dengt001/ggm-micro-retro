@@ -43,9 +43,11 @@ gbsrc/fbtest/tracetarget
 *.gbc
 *.gb
 *.nes
-*.md
+# 注意：不要用 *.md 忽略 Mega Drive ROM——那会同时忽略所有 Markdown 文档。
+# MD ROM 常见 .bin/.gen，已由上面的 *.bin 覆盖；本项目也已移除 MD/SMS。
 *.sms
 *.gg
+*.gen
 *.zip
 *.7z
 *.rar
