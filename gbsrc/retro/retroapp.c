@@ -263,6 +263,21 @@ static volatile int g_arun;
 static int16_t g_stage[256 * 2];
 static unsigned g_stage_n;
 static int cfg_audio = 1, cfg_skip, cfg_rate, cfg_fps, cfg_stretch, cfg_vol = 50;
+
+/* ---- software volume driven by the hardware wheel (tp_adc) ----
+ * The stock app never opens an ALSA mixer; it reads the resistive wheel via
+ * the touch ADC and scales samples itself. Opening the mixer from our process
+ * is what kept the BSP codec output powered down (STOCK_NOMIX fixed it), so all
+ * volume here is digital gain applied in the writer thread. */
+static int cfg_wheel = 1;          /* poll tp_adc wheel */
+static int cfg_adc_inv = 0;        /* 1 = ADC value grows as volume decreases */
+static int cfg_adc_min = 200;      /* ADC window floor (stock maps from ~200) */
+static int cfg_adc_max = 4000;     /* ADC window ceiling (12-bit full scale) */
+static int cfg_boost_pct = 250;    /* max digital gain in percent (250=2.5x) */
+static char cfg_adc_path[128] = "/sys/devices/soc/1c24800.tp_adc/value";
+static volatile int g_sw_gain_q8 = 256;  /* target gain, Q8 (256 = unity) */
+static pthread_t g_wthr;
+static volatile int g_wrun;
 static int cfg_xoff = -1, cfg_yoff = -1, cfg_scale = 0;
 /* view: "fit" keep aspect fit glass (default), "1:1" pixel-perfect centered.
  * border: "on" draw the DMG/GBC shell bitmap around the 1:1 window, "off" none.
@@ -301,12 +316,107 @@ static void *audio_thread(void *arg)
 		g_rr += take;
 		pthread_mutex_unlock(&g_amx);
 
+		/* software volume: smooth toward the wheel target once per chunk to
+		 * avoid zipper noise, then scale every S16 sample with clamp. */
+		{
+			static int cur_gq = 256;
+			int tgt = g_sw_gain_q8;
+			int d = tgt - cur_gq;
+			if(d) {
+				int step = d >> 3;
+				if(!step) step = d > 0 ? 1 : -1;
+				cur_gq += step;
+			}
+			if(cur_gq != 256) {
+				unsigned ns = take * 2u, j;
+				for(j = 0; j < ns; j++) {
+					int32_t v = ((int32_t)buf[j] * cur_gq) >> 8;
+					if(v > 32767) v = 32767;
+					else if(v < -32768) v = -32768;
+					buf[j] = (int16_t)v;
+				}
+			}
+		}
+
 		rc = snd_pcm_writei(g_pcm, buf, take);
 		if(rc < 0) {
 			if(snd_pcm_recover(g_pcm, (int)rc, 1) < 0) g_aud_fail++;
 		} else if((unsigned)rc < take) g_aud_drop += take - (unsigned)rc;
 	}
 	return NULL;
+}
+
+/* ---------- hardware volume wheel (touch ADC / PA0 divider) ----------
+ * Polls the same sysfs node the stock app reads (fd -> 1c24800.tp_adc/value)
+ * and turns it into a software gain. The ADC window/direction are cfg-tunable
+ * because the FEL recovery kernel reports a different scale than the normal
+ * system; raw values are logged so the range can be calibrated without a
+ * rebuild. */
+static int wheel_read_raw(void)
+{
+	FILE *f = fopen(cfg_adc_path, "r");
+	char line[64];
+	int v = -1;
+	if(!f) return -1;
+	if(fgets(line, sizeof(line), f)) v = atoi(line);
+	fclose(f);
+	return v;
+}
+
+static void *wheel_thread(void *arg)
+{
+	int lo = cfg_adc_min, hi = cfg_adc_max;
+	int bad_logged = 0, tick = 0;
+	(void)arg;
+	if(hi < lo) { int t = lo; lo = hi; hi = t; }
+
+	logf_("wheel: start path=%s win=%d..%d inv=%d boost=%d%%",
+	      cfg_adc_path, lo, hi, cfg_adc_inv, cfg_boost_pct);
+
+	while(g_wrun) {
+		int raw = wheel_read_raw();
+		if(raw < 0) {
+			if(!bad_logged) {
+				logf_("wheel: cannot read %s (wheel disabled)", cfg_adc_path);
+				bad_logged = 1;
+			}
+			break;
+		}
+		if(hi > lo) {
+			float x = (float)(raw - lo) / (float)(hi - lo);
+			float curve, maxg;
+			int gq;
+			if(x < 0) x = 0; else if(x > 1) x = 1;
+			if(cfg_adc_inv) x = 1.0f - x;
+			/* perceptual taper: fine control at the low end */
+			curve = x * x;
+			maxg = cfg_boost_pct / 100.0f;
+			gq = (int)(256.0f * maxg * curve);
+			if(gq < 0) gq = 0;
+			g_sw_gain_q8 = gq;
+			if((tick++ % 8) == 0)
+				logf_("wheel: raw=%d x=%.2f gq=%d", raw, x, gq);
+		}
+		usleep(120000);
+	}
+	return NULL;
+}
+
+static void wheel_start(void)
+{
+	g_wrun = 1;
+	if(pthread_create(&g_wthr, NULL, wheel_thread, NULL) != 0) {
+		g_wrun = 0;
+		logf_("wheel: thread create failed");
+	}
+}
+
+static void wheel_stop(void)
+{
+	if(g_wrun) {
+		g_wrun = 0;
+		pthread_join(g_wthr, NULL);
+	}
 }
 
 /* ---------- mixer (volume + amp switches) ----------
@@ -662,6 +772,7 @@ static void audio_open(unsigned core_rate)
 	if(!getenv("NOMIX")) audio_mixer_init();
 	else logf_("audio: mixer init skipped (NOMIX)");
 #endif
+	if(cfg_wheel) wheel_start();
 }
 
 static void beep(unsigned hz, int ms)
@@ -944,6 +1055,7 @@ static void audio_close(void)
 			while((p = (long)snd_pcm_avail_update(g_pcm)) > 0 && guard++ < 200) usleep(5000);
 		}
 	}
+	wheel_stop();
 	snd_pcm_drain(g_pcm);
 	snd_pcm_close(g_pcm);
 	g_pcm = NULL;
@@ -2100,6 +2212,18 @@ int main(int argc, char **argv)
 	       av.geometry.base_width, av.geometry.base_height, av.timing.fps);
 	cfg_audio = cfg_get("audio", 1);
 	cfg_vol = cfg_get("vol", 50);
+	cfg_wheel = cfg_get("wheel", 1);
+	cfg_adc_inv = cfg_get("adcinv", 0);
+	cfg_adc_min = cfg_get("adcmin", 200);
+	cfg_adc_max = cfg_get("adcmax", 4000);
+	cfg_boost_pct = cfg_get("boost", 250);
+	if(cfg_boost_pct < 100) cfg_boost_pct = 100;
+	if(cfg_boost_pct > 600) cfg_boost_pct = 600;
+	cfg_str("adcpath", "/sys/devices/soc/1c24800.tp_adc/value",
+	        cfg_adc_path, sizeof(cfg_adc_path));
+	logf_("wheel cfg: en=%d inv=%d win=%d..%d boost=%d%% path=%s",
+	      cfg_wheel, cfg_adc_inv, cfg_adc_min, cfg_adc_max,
+	      cfg_boost_pct, cfg_adc_path);
 	cfg_skip = cfg_get("frameskip", 0);
 	cfg_rate = cfg_get("rate", 0);
 	cfg_fps = cfg_get("fps", 0);
