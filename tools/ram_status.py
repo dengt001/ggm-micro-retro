@@ -1,0 +1,2 @@
+import socket,paramiko,subprocess
+ip=subprocess.check_output(['powershell','-NoProfile','-Command','(Get-NetIPAddress -AddressFamily IPv4 -InterfaceIndex 49).IPAddress'],text=True).strip();s=socket.socket();s.bind((ip,0));s.connect(('169.254.215.100',22));t=paramiko.Transport(s);t.start_client();t.auth_none('root');c=t.open_session();c.exec_command('ps | grep "[a]pp"; cat /tmp/ggtest.log; cat /proc/294/status | head -20');print(c.makefile().read().decode(errors='replace'));print(c.makefile_stderr().read().decode(errors='replace'));t.close()

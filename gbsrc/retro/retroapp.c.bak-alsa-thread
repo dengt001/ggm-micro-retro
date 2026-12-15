@@ -1,0 +1,852 @@
+/* retroapp - minimal libretro host for the Game Gear Micro (F1C100s).
+ *
+ * One host, several cores (compile-time): QuickNES for FC, Genesis Plus GX for MD.
+ *
+ *   retroapp <rom>                 interactive (built with -DINTERACTIVE=1)
+ *   retroapp <rom> --frames N      headless: run N frames, dump <rom>.ppm
+ *
+ * framebuffer: /dev/fb0 native mode (240x240x32, yres_virtual=480 double page).
+ *              The panel mode is NEVER rewritten - forcing 256x238 blacks out
+ *              the LCD because the disp driver reprograms the panel timing.
+ * input:       /dev/input/event0 (evdev key events)
+ * save ram:    <sysdir>/save/<rom>.srm
+ */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <stdint.h>
+#include <zlib.h>
+#include <unistd.h>
+#include <time.h>
+#include <fcntl.h>
+#include <errno.h>
+#include <signal.h>
+#include <stdarg.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <linux/fb.h>
+#include <linux/input.h>
+
+#include "libretro.h"
+
+#ifndef CORE_NAME
+#define CORE_NAME "CORE"
+#endif
+#ifndef CORE_MAX_W
+#define CORE_MAX_W 320
+#endif
+#ifndef CORE_MAX_H
+#define CORE_MAX_H 240
+#endif
+
+#define FB_W 240
+#define FB_H 240
+
+/* ---------- video ---------- */
+static uint32_t *g_frame;
+static unsigned g_fw, g_fh, g_pitch;
+static enum retro_pixel_format g_pixfmt = RETRO_PIXEL_FORMAT_0RGB1555;
+static int g_have_frame;
+static int g_scale = 0;      /* 0 = auto fit */
+static int g_xoff = -1, g_yoff = -1;
+
+static void video_refresh(const void *data, unsigned width, unsigned height, size_t pitch)
+{
+	if(!data) return;
+	if(width > CORE_MAX_W || height > CORE_MAX_H) return;  /* never record a size we cannot store */
+	g_fw = width;
+	g_fh = height;
+	g_pitch = (unsigned)pitch;
+	{
+		const uint8_t *src = (const uint8_t *)data;
+		unsigned y, x;
+		for(y = 0; y < height; y++) {
+			const uint8_t *row = src + (size_t)y * pitch;
+			uint32_t *dst = g_frame + (size_t)y * CORE_MAX_W;
+			if(g_pixfmt == RETRO_PIXEL_FORMAT_XRGB8888) {
+				memcpy(dst, row, (size_t)width * 4);
+			} else if(g_pixfmt == RETRO_PIXEL_FORMAT_RGB565) {
+				const uint16_t *s = (const uint16_t *)row;
+				for(x = 0; x < width; x++) {
+					uint16_t c = s[x];
+					dst[x] = (uint32_t)(((c >> 11) & 0x1f) << 19 | ((c >> 5) & 0x3f) << 10 | (c & 0x1f) << 3);
+				}
+			} else {
+				const uint16_t *s = (const uint16_t *)row;
+				for(x = 0; x < width; x++) {
+					uint16_t c = s[x];
+					dst[x] = (uint32_t)(((c >> 10) & 0x1f) << 19 | ((c >> 5) & 0x1f) << 11 | (c & 0x1f) << 3);
+				}
+			}
+		}
+	}
+	g_have_frame = 1;
+}
+
+static void logline(const char *s);
+static void logf_(const char *fmt, ...);
+
+/* A core dying silently tells us nothing, and that is exactly what GB/GBC/SMS
+ * did on hardware while running fine under qemu (which fixes up unaligned
+ * accesses). Record the signal and the faulting address before dying. */
+static void fatal_sig(int sig)
+{
+	char b[160];
+	int n = snprintf(b, sizeof(b), "FATAL sig=%d (%s) fault=%p\n", sig,
+	                 sig == SIGBUS ? "SIGBUS" : (sig == SIGSEGV ? "SIGSEGV" : "other"),
+	                 (void *)0);
+	if(n > 0) { if(write(2, b, (size_t)n) < 0) { /* ignore */ } }
+	_exit(128 + sig);
+}
+
+static void install_fatal_handlers(void)
+{
+	struct sigaction sa;
+	memset(&sa, 0, sizeof(sa));
+	sa.sa_handler = fatal_sig;
+	sa.sa_flags = SA_NODEFER;
+	sigaction(SIGBUS, &sa, NULL);
+	sigaction(SIGSEGV, &sa, NULL);
+	sigaction(SIGILL, &sa, NULL);
+	sigaction(SIGFPE, &sa, NULL);
+}
+
+/* ---------- audio (ALSA client API) ----------
+ * The firmware ships musl-built libasound.so.2 (the stock app uses it) and no
+ * OSS /dev/dsp. Hand-rolling the kernel PCM ABI was a dead end - the driver
+ * rejected every self-built hw_params - so the cores link dynamically against
+ * the firmware's own libasound. The "default" device plug-converts, so a core's
+ * native rate (Gambatte: 32768Hz) needs no resampler of ours. If libasound is
+ * missing the cores still run, only silent. */
+typedef struct _snd_pcm snd_pcm_t;
+
+extern int snd_pcm_open(snd_pcm_t **pcm, const char *name, int stream, int mode);
+extern int snd_pcm_set_params(snd_pcm_t *pcm, int format, int access, unsigned channels,
+                              unsigned rate, int soft_resample, unsigned latency);
+extern long snd_pcm_writei(snd_pcm_t *pcm, const void *buf, unsigned long size);
+extern int snd_pcm_recover(snd_pcm_t *pcm, int err, int silent);
+extern int snd_pcm_drain(snd_pcm_t *pcm);
+extern int snd_pcm_close(snd_pcm_t *pcm);
+extern const char *snd_strerror(int errnum);
+
+#define PCM_PLAYBACK    0
+#define PCM_FMT_S16_LE  2
+#define PCM_ACC_RW_I    3
+
+static snd_pcm_t *g_pcm;
+static unsigned long g_aud_write, g_aud_drop, g_aud_fail;
+
+static void audio_open(unsigned rate)
+{
+	int rc;
+
+	if(!rate) rate = 44100;
+	{
+		static const char *devs[] = { "default", "plughw:0,0", "hw:0,0", NULL };
+		int i;
+		for(i = 0; devs[i]; i++) {
+			rc = snd_pcm_open(&g_pcm, devs[i], PCM_PLAYBACK, 0);
+			if(rc >= 0) { logf_("audio: opened %s", devs[i]); break; }
+			logf_("audio: open %s failed rc=%d (%s)", devs[i], rc, snd_strerror(rc));
+			g_pcm = NULL;
+		}
+		if(!g_pcm) return;
+	}
+	rc = snd_pcm_set_params(g_pcm, PCM_FMT_S16_LE, PCM_ACC_RW_I, 2, rate, 1, 120000);
+	if(rc < 0) {
+		logf_("audio: set_params(rate=%u) failed rc=%d (%s)", rate, rc, snd_strerror(rc));
+		snd_pcm_close(g_pcm);
+		g_pcm = NULL;
+		return;
+	}
+	logf_("audio: alsa ok rate=%u", rate);
+}
+
+static void audio_close(void)
+{
+	if(g_pcm) {
+		snd_pcm_drain(g_pcm);
+		snd_pcm_close(g_pcm);
+		g_pcm = NULL;
+		logf_("audio: close writes=%lu drops=%lu fails=%lu", g_aud_write, g_aud_drop, g_aud_fail);
+	}
+}
+
+static size_t audio_batch(const int16_t *d, size_t n)
+{
+	long rc;
+
+	if(!g_pcm || !d || !n) return n;
+	rc = snd_pcm_writei(g_pcm, d, (unsigned long)n);
+	if(rc < 0) {
+		if(snd_pcm_recover(g_pcm, (int)rc, 1) < 0) g_aud_fail++;
+		else g_aud_drop++;
+		return n;
+	}
+	if((size_t)rc < n) g_aud_drop++;
+	g_aud_write++;
+	return n;
+}
+
+static void audio_sample(int16_t l, int16_t r)
+{
+	int16_t s[2];
+	if(!g_pcm) return;
+	s[0] = l; s[1] = r;
+	(void)audio_batch(s, 1);
+}
+
+/* ---------- input ---------- */
+static uint16_t g_joy;
+static int g_infd = -1;
+
+#define EV_A      0
+#define EV_B      1
+#define EV_SELECT 2
+#define EV_START  3
+#define EV_UP     4
+#define EV_DOWN   5
+#define EV_LEFT   6
+#define EV_RIGHT  7
+
+static int key_to_retro(int code)
+{
+	switch(code) {
+	/* this unit's d-pad is wired inverted (measured on hardware): a physical
+	 * UP produces KEY_DOWN and a physical LEFT produces KEY_RIGHT */
+	case BTN_DPAD_UP: case KEY_UP:    return EV_DOWN;
+	case BTN_DPAD_DOWN: case KEY_DOWN:  return EV_UP;
+	case BTN_DPAD_LEFT: case KEY_LEFT:  return EV_RIGHT;
+	case BTN_DPAD_RIGHT: case KEY_RIGHT: return EV_LEFT;
+	/* this handheld has exactly seven keys (gpio-keys): dpad + TL + TR + START.
+	 * button "1" = BTN_TL, button "2" = BTN_TR; there is no SELECT at all,
+	 * so SELECT is derived from 1+2 held together (see input_poll_cb). */
+	case BTN_TL: case BTN_SOUTH: case KEY_Z: case KEY_ENTER: case KEY_SPACE: return EV_A;
+	case BTN_TR: case BTN_EAST: case KEY_X: case KEY_LEFTCTRL: return EV_B;
+	case BTN_START: return EV_START;
+	case BTN_SELECT: case KEY_RIGHTSHIFT: return EV_SELECT;
+	default: return -1;
+	}
+}
+
+static void input_poll_cb(void)
+{
+	struct input_event ev;
+	int bit;
+	if(g_infd < 0) return;
+	while(read(g_infd, &ev, sizeof(ev)) == (ssize_t)sizeof(ev)) {
+		if(ev.type != EV_KEY) continue;
+		bit = key_to_retro(ev.code);
+		if(bit < 0) continue;
+		if(ev.value) g_joy |= (uint16_t)(1u << bit);
+		else g_joy &= (uint16_t)~(1u << bit);
+	}
+	/* no SELECT button on this hardware: 1+2 together is SELECT */
+	if((g_joy & (1u << EV_A)) && (g_joy & (1u << EV_B))) g_joy |= (uint16_t)(1u << EV_SELECT);
+	else g_joy &= (uint16_t)~(1u << EV_SELECT);
+}
+
+static int16_t input_state_cb(unsigned port, unsigned device, unsigned index, unsigned id)
+{
+	(void)port; (void)device; (void)index;
+	return (g_joy & (1u << id)) ? 1 : 0;
+}
+
+/* ---------- environment ---------- */
+static char g_sysdir[256] = "/mnt/UDISK/system/retro";
+static char g_savedir[256] = "/mnt/UDISK/system/retro/save";
+
+static bool env_cb(unsigned cmd, void *data)
+{
+	switch(cmd) {
+	case RETRO_ENVIRONMENT_SET_PIXEL_FORMAT:
+		if(data) g_pixfmt = *(const enum retro_pixel_format *)data;
+		return true;
+	case RETRO_ENVIRONMENT_GET_SYSTEM_DIRECTORY:
+		*(const char **)data = g_sysdir;
+		return true;
+	case RETRO_ENVIRONMENT_GET_SAVE_DIRECTORY:
+		*(const char **)data = g_savedir;
+		return true;
+	case RETRO_ENVIRONMENT_GET_CAN_DUPE:
+		*(bool *)data = true;
+		return true;
+	case RETRO_ENVIRONMENT_GET_VARIABLE:
+		if(data) ((struct retro_variable *)data)->value = NULL;
+		return false;
+	case RETRO_ENVIRONMENT_GET_VARIABLE_UPDATE:
+		*(bool *)data = false;
+		return true;
+	case RETRO_ENVIRONMENT_GET_LANGUAGE:
+		if(data) *(unsigned *)data = RETRO_LANGUAGE_ENGLISH;
+		return true;
+	case RETRO_ENVIRONMENT_GET_LOG_INTERFACE:
+		return false;
+	case RETRO_ENVIRONMENT_GET_INPUT_BITMASKS:
+		return false;
+	case RETRO_ENVIRONMENT_GET_AUDIO_VIDEO_ENABLE:
+		/* bit0 = video, bit1 = audio: cores that get no answer assume "all off" */
+		if(data) *(int *)data = 3;
+		return true;
+	case RETRO_ENVIRONMENT_GET_GAME_INFO_EXT:
+		/* honest answer: we only hand the core a plain buffer */
+		return false;
+	default:
+		/* libretro convention: unhandled = false, so cores fall back to
+		   the plain retro_game_info path instead of trusting garbage */
+		return false;
+	}
+}
+
+/* ---------- helpers ---------- */
+static double now_ms(void)
+{
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1000000.0;
+}
+
+static int dump_ppm(const char *rom, unsigned w, unsigned h)
+{
+	char path[600];
+	FILE *o;
+	unsigned x, y;
+	snprintf(path, sizeof(path), "%s.ppm", rom);
+	o = fopen(path, "wb");
+	if(!o) return -1;
+	fprintf(o, "P6\n%u %u\n255\n", w, h);
+	for(y = 0; y < h; y++)
+		for(x = 0; x < w; x++) {
+			uint32_t c = g_frame[(size_t)y * CORE_MAX_W + x];
+			fputc((c >> 16) & 0xff, o);
+			fputc((c >> 8) & 0xff, o);
+			fputc(c & 0xff, o);
+		}
+	fclose(o);
+	return 0;
+}
+
+/* ---------- interactive framebuffer ---------- */
+static unsigned char *g_fb;
+static int g_fbw, g_fbh, g_fbstride, g_fbbpp, g_fbfd = -1;
+/* the part of the framebuffer that is actually on the glass */
+#define VIS_W 240
+#define VIS_H 180
+static int g_dw, g_dh, g_dx, g_dy;
+/* mapping tables are indexed by PANEL pixels, not by core pixels */
+static int g_sx0[FB_W], g_sx1[FB_W];
+static int g_sy0[FB_H], g_sy1[FB_H];
+static int g_cy;         /* first source row actually shown (overscan trim) */
+static int g_shown_h;    /* number of source rows mapped onto the panel */
+static int g_fake;       /* 1 = render into a panel-sized RAM buffer (desktop test) */
+static uint32_t *g_fakebuf;
+
+static void sysfs_wr(const char *path, const char *val)
+{
+	int fd = open(path, O_WRONLY);
+	if(fd < 0) return;
+	if(write(fd, val, strlen(val)) < 0) { /* ignore */ }
+	close(fd);
+}
+
+/* Bring the panel up exactly like the stock SEGA app: 12.5kHz backlight PWM
+ * and lcdporch=24. Without these the LCD only shows a faint glow. */
+static void panel_init(void)
+{
+	if(access("/sys/class/pwm/pwmchip0/pwm0", F_OK) != 0) {
+		sysfs_wr("/sys/class/pwm/pwmchip0/export", "0");
+		usleep(120000);
+	}
+	sysfs_wr("/sys/class/pwm/pwmchip0/pwm0/period", "80000");
+	sysfs_wr("/sys/class/pwm/pwmchip0/pwm0/duty_cycle", "80000");
+	sysfs_wr("/sys/class/pwm/pwmchip0/pwm0/enable", "1");
+	sysfs_wr("/sys/kernel/screen_update/lcdporch", "24");
+}
+
+static int fb_open(void)
+{
+	struct fb_var_screeninfo vi;
+	struct fb_fix_screeninfo fi;
+	void *m;
+	size_t maplen;
+
+	if(g_fake) {
+		g_fakebuf = (uint32_t *)calloc((size_t)FB_W * FB_H, 4);
+		if(!g_fakebuf) return -5;
+		g_fb = (unsigned char *)g_fakebuf;
+		g_fbw = FB_W; g_fbh = FB_H;
+		g_fbbpp = 32; g_fbstride = FB_W * 4;
+		return 0;
+	}
+
+	panel_init();
+	g_fbfd = open("/dev/fb0", O_RDWR);
+	if(g_fbfd < 0) return -1;
+	memset(&vi, 0, sizeof(vi));
+	if(ioctl(g_fbfd, FBIOGET_VSCREENINFO, &vi) < 0) return -2;
+	/* never call FBIOPUT_VSCREENINFO here: the panel owns its mode */
+	if(ioctl(g_fbfd, FBIOGET_FSCREENINFO, &fi) < 0) return -3;
+	g_fbw = (int)vi.xres;
+	g_fbh = (int)vi.yres;
+	g_fbbpp = (int)vi.bits_per_pixel;
+	g_fbstride = (int)(fi.line_length ? fi.line_length : (unsigned)(g_fbw * (g_fbbpp / 8)));
+	maplen = (size_t)g_fbstride * (vi.yres_virtual ? vi.yres_virtual : (unsigned)g_fbh);
+	m = mmap(NULL, maplen, PROT_READ | PROT_WRITE, MAP_SHARED, g_fbfd, 0);
+	if(m == MAP_FAILED) return -4;
+	g_fb = (unsigned char *)m;
+	return 0;
+}
+
+/*
+ * Pick how the core's picture is placed on the 256x238 panel.
+ *   - fits exactly 2x               -> pixel-perfect 2x
+ *   - narrower than the panel       -> fill the width (non-integer upscale, like GB 150%)
+ *   - fits 1:1                      -> pixel-perfect 1:1, letterboxed
+ *   - a few lines too tall (<= +16) -> trim overscan instead of squeezing
+ *   - wider than the panel (MD 320) -> downscale, averaged in blit()
+ */
+static void layout(void)
+{
+	int sw = (int)g_fw, sh = (int)g_fh, i;
+	/* Only 240x180 of the 256x238 framebuffer is actually on the glass: the
+	 * stock app settles on the same numbers (0xf0 x 0xb4). Anything below row
+	 * 180 is never scanned out, so lay games out inside that window only. */
+	const int vw = VIS_W, vh = VIS_H;
+	if(!sw || !sh) { sw = CORE_MAX_W; sh = CORE_MAX_H; }
+	g_cy = 0;
+	g_shown_h = sh;
+	if(g_scale > 0) {
+		g_dw = sw * g_scale / 100;
+		g_dh = sh * g_scale / 100;
+	} else {
+		/* Fill the glass. Every platform we ship lands within ~20% of the
+		 * panel aspect (FC 240x224, GB 160x144, SMS 256x192, MD 320x224), so
+		 * a direct stretch wastes no pixels on a 1.15" screen and the cores
+		 * average when downscaling. */
+		g_dw = vw; g_dh = vh;
+	}
+	if(g_dw > vw) g_dw = vw;
+	if(g_dh > vh) g_dh = vh;
+	if(g_dw < 1) g_dw = 1;
+	if(g_dh < 1) g_dh = 1;
+
+	/* sample ranges: one source pixel when 1:1/upscaling, a box when downscaling */
+	for(i = 0; i < g_dw; i++) {
+		int a = i * sw / g_dw, b = (i + 1) * sw / g_dw;
+		if(b <= a) b = a + 1;
+		if(b > sw) b = sw;
+		if(a >= sw) a = sw - 1;
+		g_sx0[i] = a; g_sx1[i] = b;
+	}
+	for(i = 0; i < g_dh; i++) {
+		int a = g_cy + i * g_shown_h / g_dh;
+		int b = g_cy + (i + 1) * g_shown_h / g_dh;
+		if(b <= a) b = a + 1;
+		if(b > g_cy + g_shown_h) b = g_cy + g_shown_h;
+		g_sy0[i] = a; g_sy1[i] = b;
+	}
+	g_dx = (g_xoff >= 0) ? g_xoff : (vw - g_dw) / 2;
+	g_dy = (g_yoff >= 0) ? g_yoff : (vh - g_dh) / 2;
+}
+
+static void blit(void)
+{
+	int y, x, xx, yy;
+	uint32_t *row;
+	if(!g_fb || !g_have_frame) return;
+	for(y = 0; y < g_dh; y++) {
+		int dy = g_dy + y;
+		int y0 = g_sy0[y], y1 = g_sy1[y];
+		if(dy < 0 || dy >= g_fbh) continue;
+		row = (uint32_t *)(g_fb + (size_t)dy * g_fbstride);
+		for(x = 0; x < g_dw; x++) {
+			int x0 = g_sx0[x], x1 = g_sx1[x];
+			uint32_t c;
+			if(x1 - x0 == 1 && y1 - y0 == 1) {
+				c = g_frame[(size_t)y0 * CORE_MAX_W + x0];
+			} else {
+				uint32_t r = 0, g = 0, b = 0, n = 0;
+				for(yy = y0; yy < y1; yy++) {
+					const uint32_t *sr = g_frame + (size_t)yy * CORE_MAX_W;
+					for(xx = x0; xx < x1; xx++) {
+						uint32_t p = sr[xx];
+						r += (p >> 16) & 0xff;
+						g += (p >> 8) & 0xff;
+						b += p & 0xff;
+						n++;
+					}
+				}
+				c = ((r / n) << 16) | ((g / n) << 8) | (b / n);
+			}
+			if(g_fbbpp != 32) {
+				uint16_t *r16 = (uint16_t *)row;
+				r16[g_dx + x] = (uint16_t)((((c >> 19) & 0x1f) << 11) | (((c >> 10) & 0x3f) << 5) | ((c >> 3) & 0x1f));
+			} else {
+				row[g_dx + x] = c;
+			}
+		}
+	}
+	if(g_fake) return;
+	/* NO fsync here: on this board fsync(fb) costs hundreds of milliseconds
+	 * per frame (it showed up as worst=1200ms and ~25fps on QuickNES). The
+	 * framebuffer is ordinary cached memory, so plain stores reach the panel. */
+	{
+		static int upd = -1;
+		if(upd < 0) upd = open("/sys/kernel/screen_update/update", O_WRONLY);
+		if(upd >= 0) { if(write(upd, "1\n", 2) < 0) { /* ignore */ } }
+	}
+}
+
+/* dump the whole panel (256x238) exactly as the handheld would show it */
+static int dump_panel(const char *path)
+{
+	FILE *o = fopen(path, "wb");
+	int x, y;
+	if(!o) return -1;
+	fprintf(o, "P6\n%d %d\n255\n", g_fbw, g_fbh);
+	for(y = 0; y < g_fbh; y++) {
+		const uint32_t *r = (const uint32_t *)(g_fb + (size_t)y * g_fbstride);
+		for(x = 0; x < g_fbw; x++) {
+			uint32_t c = r[x];
+			fputc((c >> 16) & 0xff, o);
+			fputc((c >> 8) & 0xff, o);
+			fputc(c & 0xff, o);
+		}
+	}
+	fclose(o);
+	return 0;
+}
+
+/* synthetic geometry test card: 1px border + 8px frame + 16px grid + corner blocks */
+static void pattern_fill(unsigned w, unsigned h)
+{
+	unsigned x, y;
+	for(y = 0; y < h; y++) {
+		for(x = 0; x < w; x++) {
+			uint32_t c = 0x101010;
+			if(x < 8 || y < 8 || x + 8 > w || y + 8 > h) c = 0x0000ff;      /* blue frame */
+			if(((x / 16) + (y / 16)) & 1) c = 0x2a2a2a;                     /* grid */
+			if(x % 16 == 0 || y % 16 == 0) c = 0x00ff00;                    /* grid lines */
+			if(x == 0 || y == 0 || x + 1 == w || y + 1 == h) c = 0xffffff;   /* 1px white border */
+			g_frame[(size_t)y * CORE_MAX_W + x] = c;
+		}
+	}
+	/* corner blocks + center cross prove nothing is cropped */
+	for(y = 10; y < 22; y++)
+		for(x = 10; x < 22; x++) g_frame[(size_t)y * CORE_MAX_W + x] = 0x00ffff;
+	for(y = h - 22; y < h - 10; y++)
+		for(x = w - 22; x < w - 10; x++) g_frame[(size_t)y * CORE_MAX_W + x] = 0xff00ff;
+	for(y = h / 2 - 1; y <= h / 2 + 1; y++)
+		for(x = w / 4; x < w * 3 / 4; x++) g_frame[(size_t)y * CORE_MAX_W + x] = 0xffff00;
+	g_fw = w; g_fh = h; g_have_frame = 1;
+}
+
+/* ---------- save ram ---------- */
+static char g_srmpath[512];
+static char g_rompath[512];
+
+static void sram_load(void)
+{
+	FILE *f;
+	void *mem = retro_get_memory_data(RETRO_MEMORY_SAVE_RAM);
+	size_t sz = retro_get_memory_size(RETRO_MEMORY_SAVE_RAM);
+	if(!mem || !sz || !g_srmpath[0]) return;
+	f = fopen(g_srmpath, "rb");
+	if(!f) return;
+	if(fread(mem, 1, sz, f) != sz) { /* short file is fine */ }
+	fclose(f);
+}
+
+static void sram_save(void)
+{
+	FILE *f;
+	void *mem = retro_get_memory_data(RETRO_MEMORY_SAVE_RAM);
+	size_t sz = retro_get_memory_size(RETRO_MEMORY_SAVE_RAM);
+	if(!mem || !sz || !g_srmpath[0]) return;
+	f = fopen(g_srmpath, "wb");
+	if(!f) return;
+	fwrite(mem, 1, sz, f);
+	fclose(f);
+}
+
+static void set_paths(const char *rom)
+{
+	const char *base = strrchr(rom, '/');
+	size_t n;
+	base = base ? base + 1 : rom;
+	n = strcspn(base, ".");
+	mkdir(g_sysdir, 0755);
+	mkdir(g_savedir, 0755);
+	snprintf(g_srmpath, sizeof(g_srmpath), "%s/%.*s.srm", g_savedir, (int)n, base);
+}
+
+/* ---------- rom loading (plain or gzip) ---------- */
+static int load_rom_file(const char *path, void **out, size_t *outsz)
+{
+	size_t len = strlen(path);
+	if(len > 3 && !strcasecmp(path + len - 3, ".gz")) {
+		gzFile g = gzopen(path, "rb");
+		size_t cap = 1u << 20, got = 0;
+		unsigned char *buf;
+		if(!g) return -1;
+		buf = (unsigned char *)malloc(cap);
+		if(!buf) { gzclose(g); return -1; }
+		for(;;) {
+			int n;
+			if(got == cap) {
+				unsigned char *nb;
+				cap <<= 1;
+				nb = (unsigned char *)realloc(buf, cap);
+				if(!nb) { free(buf); gzclose(g); return -1; }
+				buf = nb;
+			}
+			n = gzread(g, buf + got, (unsigned)(cap - got));
+			if(n < 0) { free(buf); gzclose(g); return -1; }
+			if(n == 0) break;
+			got += (size_t)n;
+		}
+		gzclose(g);
+		*out = buf;
+		*outsz = got;
+		return 0;
+	}
+	{
+		FILE *f = fopen(path, "rb");
+		long sz;
+		if(!f) return -1;
+		fseek(f, 0, SEEK_END);
+		sz = ftell(f);
+		fseek(f, 0, SEEK_SET);
+		if(sz <= 0) { fclose(f); return -1; }
+		*out = malloc((size_t)sz);
+		if(!*out) { fclose(f); return -1; }
+		if(fread(*out, 1, (size_t)sz, f) != (size_t)sz) { fclose(f); return -1; }
+		fclose(f);
+		*outsz = (size_t)sz;
+		return 0;
+	}
+}
+
+static void logline(const char *s)
+{
+	char p[300];
+	FILE *f;
+	snprintf(p, sizeof(p), "%s/log.txt", g_sysdir);
+	f = fopen(p, "a");
+	if(!f) return;
+	fprintf(f, "%s\n", s);
+	fclose(f);
+}
+
+static void logf_(const char *fmt, ...)
+{
+	char b[300];
+	va_list ap;
+	va_start(ap, fmt);
+	vsnprintf(b, sizeof(b), fmt, ap);
+	va_end(ap);
+	logline(b);
+}
+
+int main(int argc, char **argv)
+{
+	static struct retro_system_av_info av;
+	struct retro_game_info info;
+	const char *rom;
+	const char *shot = NULL, *pat = NULL;
+	long frames = 0, i;
+	int rc;
+
+	if(argc < 2) {
+		fprintf(stderr, "usage: %s <rom|pattern> [--frames N] [--scale P] [--sysdir DIR]\n"
+		        "       [--fakefb] [--shot FILE] [--pattern WxH]\n", argv[0]);
+		return 2;
+	}
+	rom = argv[1];
+	{
+		int ai;
+		fprintf(stderr, "retroapp start pid=%d argc=%d", (int)getpid(), argc);
+		for(ai = 0; ai < argc; ai++) fprintf(stderr, " [%s]", argv[ai]);
+		fprintf(stderr, "\n");
+		fflush(stderr);
+	}
+	for(i = 2; i < argc; i++) {
+		if(!strcmp(argv[i], "--frames") && i + 1 < argc) frames = atol(argv[++i]);
+		else if(!strcmp(argv[i], "--scale") && i + 1 < argc) g_scale = atoi(argv[++i]);
+		else if(!strcmp(argv[i], "--fakefb")) g_fake = 1;
+		else if(!strcmp(argv[i], "--shot") && i + 1 < argc) shot = argv[++i];
+		else if(!strcmp(argv[i], "--pattern") && i + 1 < argc) pat = argv[++i];
+		else if(!strcmp(argv[i], "--sysdir") && i + 1 < argc) {
+			snprintf(g_sysdir, sizeof(g_sysdir), "%s", argv[++i]);
+			snprintf(g_savedir, sizeof(g_savedir), "%s/save", g_sysdir);
+		}
+	}
+
+	g_frame = calloc((size_t)CORE_MAX_W * CORE_MAX_H, 4);
+	if(!g_frame) return 3;
+
+	if(pat) {
+		/* geometry self-test: no core involved, only the panel mapping */
+		unsigned pw = 256, ph = 224;
+		sscanf(pat, "%ux%u", &pw, &ph);
+		if(!pw || !ph || pw > CORE_MAX_W || ph > CORE_MAX_H) {
+			fprintf(stderr, "pattern %ux%u does not fit core canvas %dx%d\n", pw, ph, CORE_MAX_W, CORE_MAX_H);
+			return 2;
+		}
+		g_fake = 1;
+		if(fb_open() != 0) { fprintf(stderr, "panel buffer failed\n"); return 8; }
+		pattern_fill(pw, ph);
+		layout();
+		blit();
+		printf("pattern %ux%u -> %dx%d at %d,%d (panel %dx%d%s)\n",
+		       pw, ph, g_dw, g_dh, g_dx, g_dy, g_fbw, g_fbh,
+		       g_cy ? ", overscan trimmed" : "");
+		rc = dump_panel(shot ? shot : "panel.ppm");
+		return rc == 0 ? 0 : 7;
+	}
+
+	retro_set_environment(env_cb);
+	retro_set_video_refresh(video_refresh);
+	retro_set_audio_sample(audio_sample);
+	retro_set_audio_sample_batch(audio_batch);
+	retro_set_input_poll(input_poll_cb);
+	retro_set_input_state(input_state_cb);
+	retro_init();
+
+	{
+		void *buf = NULL;
+		size_t sz = 0;
+		size_t len = strlen(rom);
+		if(load_rom_file(rom, &buf, &sz) != 0) {
+			fprintf(stderr, "cannot open %s\n", rom);
+			logline("rom open failed");
+			return 4;
+		}
+		memset(&info, 0, sizeof(info));
+		/* cores such as GPGX pick the system from the file extension, so a
+		 * ".gz" tail must not reach them: present the inner name instead. */
+		snprintf(g_rompath, sizeof(g_rompath), "%s", rom);
+		if(len > 3 && !strcasecmp(g_rompath + len - 3, ".gz")) g_rompath[len - 3] = 0;
+		info.path = g_rompath;
+		info.data = buf;
+		info.size = sz;
+	}
+	if(!retro_load_game(&info)) {
+		fprintf(stderr, "core refused %s\n", rom);
+		logline("core refused rom");
+		return 6;
+	}
+	retro_get_system_av_info(&av);
+	set_paths(g_rompath);
+	if(!g_fake) install_fatal_handlers();
+	printf("core=%s rom=%s %ux%u fps=%.3f\n", CORE_NAME, g_rompath,
+	       av.geometry.base_width, av.geometry.base_height, av.timing.fps);
+	if(!g_fake) audio_open((unsigned)(av.timing.sample_rate + 0.5));
+
+	if(frames > 0) {
+		double t0 = now_ms();
+		if(g_fake) {
+			if(fb_open() != 0) { fprintf(stderr, "panel buffer failed\n"); return 8; }
+			/* layout() runs once we know the real picture size (first frame) */
+		}
+		for(i = 0; i < frames; i++) {
+			retro_run();
+			if(g_fake && i + 1 == frames) { if(g_fw != (unsigned)g_dw || g_fh != (unsigned)g_dh) layout(); blit(); }
+		}
+		printf("ran %ld frames in %.0f ms (%.1f fps equivalent)\n",
+		       frames, now_ms() - t0, frames * 1000.0 / (now_ms() - t0));
+		rc = g_have_frame ? dump_ppm(rom, g_fw, g_fh) : -1;
+		if(g_fake && g_have_frame) {
+			char pb[600];
+			snprintf(pb, sizeof(pb), "%s.panel.ppm", rom);
+			dump_panel(shot ? shot : pb);
+			printf("panel %dx%d <- core %ux%u at %d,%d scale %dx%d%s\n",
+			       g_fbw, g_fbh, g_fw, g_fh, g_dx, g_dy, g_dw, g_dh,
+			       g_cy ? " (overscan trimmed)" : "");
+		}
+		sram_save();
+		retro_unload_game();
+		retro_deinit();
+		return rc == 0 ? 0 : 7;
+	}
+
+	/* ---------- interactive ---------- */
+	{
+		double frame_ms, acc, t0, lastsave, worst = 0;
+		unsigned long nfr = 0, skipped = 0;
+		int skip = 0;
+		char lb[128];
+
+		if(fb_open() != 0) { fprintf(stderr, "no framebuffer\n"); logline("fb open failed"); return 8; }
+		g_infd = open("/dev/input/event0", O_RDONLY | O_NONBLOCK);
+		layout();
+		sram_load();
+
+		snprintf(lb, sizeof(lb), "start %s %ux%u -> %dx%d at %d,%d fps=%.2f",
+			 rom, g_fw, g_fh, g_dw, g_dh, g_dx, g_dy, av.timing.fps);
+		logline(lb);
+
+		frame_ms = 1000.0 / (av.timing.fps > 1.0 ? av.timing.fps : 60.0);
+		t0 = now_ms();
+		acc = t0;
+		lastsave = t0;
+
+		for(;;) {
+			double tn = now_ms();
+			int quit;
+
+			if(tn - acc >= frame_ms - 1.0) {
+				double t1;
+				int64_t run_start;
+
+				/* quit: START + button 2 held together for 0.8s. Button 2 on
+				 * its own is the game's B button and must never exit. */
+				{
+					static int combo = 0;
+					if((g_joy >> EV_START) & 1) {
+						if(((g_joy >> EV_B) & 1)) {
+							if(!combo) combo = 1;
+							else if(++combo > 48) { quit = 1; break; }
+						} else combo = 0;
+					} else combo = 0;
+					quit = 0;
+				}
+
+				run_start = (int64_t)now_ms();
+				retro_run();
+				t1 = now_ms();
+				nfr++;
+				if(t1 - run_start > worst) worst = t1 - run_start;
+
+				if(!skip) {
+					if(g_fw != (unsigned)g_dw || g_fh != (unsigned)g_dh) layout();
+					blit();
+				} else skipped++;
+
+				/* adaptive: if a frame costs more than the budget, halve the rate */
+				if(t1 - run_start > frame_ms * 1.1) frame_ms = 1000.0 / 30.0;
+				else if(t1 - run_start < frame_ms * 0.5 && frame_ms > 1000.0 / 60.0) frame_ms = 1000.0 / 60.0;
+
+				acc += frame_ms;
+				if(now_ms() - acc > frame_ms * 4) acc = now_ms();
+				if(now_ms() - lastsave > 15000.0) { sram_save(); lastsave = now_ms(); }
+
+				if(quit) break;
+			} else {
+				input_poll_cb();
+				usleep(500);
+			}
+		}
+		sram_save();
+		snprintf(lb, sizeof(lb), "stop frames=%lu skipped=%lu worst=%.1fms avg=%.1fms",
+			 nfr, skipped, worst, (now_ms() - t0) / (double)(nfr ? nfr : 1));
+		logline(lb);
+		logf_("audio: writes=%lu drops=%lu fails=%lu", g_aud_write, g_aud_drop, g_aud_fail);
+	}
+	audio_close();
+	retro_unload_game();
+	retro_deinit();
+	return 0;
+}

@@ -1,0 +1,3 @@
+import socket,paramiko
+s=socket.socket();s.bind(('169.254.87.130',0));s.connect(('169.254.215.100',22));t=paramiko.Transport(s);t.start_client();t.auth_none('root')
+c=t.open_session();c.exec_command('mkdir -p /tmp/inspect-e /tmp/inspect-h; mount -t ext4 -o ro,noload /dev/nande /tmp/inspect-e && mount -t ext4 -o ro,noload /dev/nandh /tmp/inspect-h && df -k /tmp/inspect-e /tmp/inspect-h && ls -la /tmp/inspect-e /tmp/inspect-h; umount /tmp/inspect-e; umount /tmp/inspect-h'); print(c.makefile().read().decode()); print('stderr:',c.makefile_stderr().read().decode()); print('exit',c.recv_exit_status()); t.close()

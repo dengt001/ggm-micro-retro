@@ -1,0 +1,6 @@
+gbc	gbc_zelda_dx	S 赛尔达传说 DX 梦见岛.gbc	ZELDA LINK AWAKENING DX
+gbc	gbc_zelda_seasons	S 赛尔达传说 大地之章.gbc	ZELDA ORACLE OF SEASONS
+gbc	gbc_zelda_ages	S 赛尔达传说 时空之章.gbc	ZELDA ORACLE OF AGES
+gbc	gbc_dqm	Y 勇者斗恶龙 怪兽篇.gbc	DRAGON WARRIOR MONSTERS
+gbc	gbc_pokemon_gold	K 口袋妖怪 金.gbc	POKEMON GOLD
+gbc	gbc_harvest2	M 牧场物语 GB 2.gbc	HARVEST MOON GB 2

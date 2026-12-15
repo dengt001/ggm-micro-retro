@@ -1,0 +1,472 @@
+/* retroapp - minimal libretro host for the Game Gear Micro (F1C100s).
+ *
+ * One host, several cores (compile-time): QuickNES for FC, Genesis Plus GX for MD.
+ *
+ *   retroapp <rom>                 interactive (built with -DINTERACTIVE=1)
+ *   retroapp <rom> --frames N      headless: run N frames, dump <rom>.ppm
+ *
+ * framebuffer: /dev/fb0 forced to 256x238x32 like the stock app
+ * input:       /dev/input/event0 (evdev key events)
+ * save ram:    <sysdir>/save/<rom>.srm
+ */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdint.h>
+#include <unistd.h>
+#include <time.h>
+#include <fcntl.h>
+#include <errno.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <linux/fb.h>
+#include <linux/input.h>
+
+#include "libretro.h"
+
+#ifndef CORE_NAME
+#define CORE_NAME "CORE"
+#endif
+#ifndef CORE_MAX_W
+#define CORE_MAX_W 320
+#endif
+#ifndef CORE_MAX_H
+#define CORE_MAX_H 240
+#endif
+
+#define FB_W 256
+#define FB_H 238
+
+/* ---------- video ---------- */
+static uint32_t *g_frame;
+static unsigned g_fw, g_fh, g_pitch;
+static enum retro_pixel_format g_pixfmt = RETRO_PIXEL_FORMAT_0RGB1555;
+static int g_have_frame;
+static int g_scale = 0;      /* 0 = auto fit */
+static int g_xoff = -1, g_yoff = -1;
+
+static void video_refresh(const void *data, unsigned width, unsigned height, size_t pitch)
+{
+	if(!data) return;
+	g_fw = width;
+	g_fh = height;
+	g_pitch = (unsigned)pitch;
+	if(width > CORE_MAX_W || height > CORE_MAX_H) return;
+	{
+		const uint8_t *src = (const uint8_t *)data;
+		unsigned y, x;
+		for(y = 0; y < height; y++) {
+			const uint8_t *row = src + (size_t)y * pitch;
+			uint32_t *dst = g_frame + (size_t)y * CORE_MAX_W;
+			if(g_pixfmt == RETRO_PIXEL_FORMAT_XRGB8888) {
+				memcpy(dst, row, (size_t)width * 4);
+			} else if(g_pixfmt == RETRO_PIXEL_FORMAT_RGB565) {
+				const uint16_t *s = (const uint16_t *)row;
+				for(x = 0; x < width; x++) {
+					uint16_t c = s[x];
+					dst[x] = (uint32_t)(((c >> 11) & 0x1f) << 19 | ((c >> 5) & 0x3f) << 10 | (c & 0x1f) << 3);
+				}
+			} else {
+				const uint16_t *s = (const uint16_t *)row;
+				for(x = 0; x < width; x++) {
+					uint16_t c = s[x];
+					dst[x] = (uint32_t)(((c >> 10) & 0x1f) << 19 | ((c >> 5) & 0x1f) << 11 | (c & 0x1f) << 3);
+				}
+			}
+		}
+	}
+	g_have_frame = 1;
+}
+
+static void audio_sample(int16_t l, int16_t r) { (void)l; (void)r; }
+static size_t audio_batch(const int16_t *d, size_t n) { (void)d; return n; }
+
+/* ---------- input ---------- */
+static uint16_t g_joy;
+static int g_infd = -1;
+
+#define EV_A      0
+#define EV_B      1
+#define EV_SELECT 2
+#define EV_START  3
+#define EV_UP     4
+#define EV_DOWN   5
+#define EV_LEFT   6
+#define EV_RIGHT  7
+
+static int key_to_retro(int code)
+{
+	switch(code) {
+	case BTN_DPAD_UP: case KEY_UP:    return EV_UP;
+	case BTN_DPAD_DOWN: case KEY_DOWN:  return EV_DOWN;
+	case BTN_DPAD_LEFT: case KEY_LEFT:  return EV_LEFT;
+	case BTN_DPAD_RIGHT: case KEY_RIGHT: return EV_RIGHT;
+	case BTN_SOUTH: case KEY_Z: case KEY_ENTER: case KEY_SPACE: return EV_A;
+	case BTN_EAST: case KEY_X: case KEY_LEFTCTRL: return EV_B;
+	case BTN_START: return EV_START;
+	case BTN_SELECT: case KEY_RIGHTSHIFT: return EV_SELECT;
+	default: return -1;
+	}
+}
+
+static void input_poll_cb(void)
+{
+	struct input_event ev;
+	int bit;
+	if(g_infd < 0) return;
+	while(read(g_infd, &ev, sizeof(ev)) == (ssize_t)sizeof(ev)) {
+		if(ev.type != EV_KEY) continue;
+		bit = key_to_retro(ev.code);
+		if(bit < 0) continue;
+		if(ev.value) g_joy |= (uint16_t)(1u << bit);
+		else g_joy &= (uint16_t)~(1u << bit);
+	}
+}
+
+static int16_t input_state_cb(unsigned port, unsigned device, unsigned index, unsigned id)
+{
+	(void)port; (void)device; (void)index;
+	return (g_joy & (1u << id)) ? 1 : 0;
+}
+
+/* ---------- environment ---------- */
+static char g_sysdir[256] = "/mnt/UDISK/system/retro";
+static char g_savedir[256] = "/mnt/UDISK/system/retro/save";
+
+static bool env_cb(unsigned cmd, void *data)
+{
+	switch(cmd) {
+	case RETRO_ENVIRONMENT_SET_PIXEL_FORMAT:
+		if(data) g_pixfmt = *(const enum retro_pixel_format *)data;
+		return true;
+	case RETRO_ENVIRONMENT_GET_SYSTEM_DIRECTORY:
+		*(const char **)data = g_sysdir;
+		return true;
+	case RETRO_ENVIRONMENT_GET_SAVE_DIRECTORY:
+		*(const char **)data = g_savedir;
+		return true;
+	case RETRO_ENVIRONMENT_GET_CAN_DUPE:
+		*(bool *)data = true;
+		return true;
+	case RETRO_ENVIRONMENT_GET_VARIABLE:
+		if(data) ((struct retro_variable *)data)->value = NULL;
+		return false;
+	case RETRO_ENVIRONMENT_GET_VARIABLE_UPDATE:
+		*(bool *)data = false;
+		return true;
+	case RETRO_ENVIRONMENT_GET_LANGUAGE:
+		if(data) *(unsigned *)data = RETRO_LANGUAGE_ENGLISH;
+		return true;
+	case RETRO_ENVIRONMENT_GET_LOG_INTERFACE:
+		return false;
+	case RETRO_ENVIRONMENT_GET_INPUT_BITMASKS:
+		return false;
+	case RETRO_ENVIRONMENT_GET_AUDIO_VIDEO_ENABLE:
+		/* bit0 = video, bit1 = audio: cores that get no answer assume "all off" */
+		if(data) *(int *)data = 3;
+		return true;
+	case RETRO_ENVIRONMENT_GET_GAME_INFO_EXT:
+		/* honest answer: we only hand the core a plain buffer */
+		return false;
+	default:
+		/* libretro convention: unhandled = false, so cores fall back to
+		   the plain retro_game_info path instead of trusting garbage */
+		return false;
+	}
+}
+
+/* ---------- helpers ---------- */
+static double now_ms(void)
+{
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1000000.0;
+}
+
+static int dump_ppm(const char *rom, unsigned w, unsigned h)
+{
+	char path[600];
+	FILE *o;
+	unsigned x, y;
+	snprintf(path, sizeof(path), "%s.ppm", rom);
+	o = fopen(path, "wb");
+	if(!o) return -1;
+	fprintf(o, "P6\n%u %u\n255\n", w, h);
+	for(y = 0; y < h; y++)
+		for(x = 0; x < w; x++) {
+			uint32_t c = g_frame[(size_t)y * CORE_MAX_W + x];
+			fputc((c >> 16) & 0xff, o);
+			fputc((c >> 8) & 0xff, o);
+			fputc(c & 0xff, o);
+		}
+	fclose(o);
+	return 0;
+}
+
+/* ---------- interactive framebuffer ---------- */
+static unsigned char *g_fb;
+static int g_fbw, g_fbh, g_fbstride, g_fbbpp, g_fbfd = -1;
+static int g_dw, g_dh, g_dx, g_dy;
+static int g_xmap[CORE_MAX_W], g_ymap[CORE_MAX_H];
+
+static int fb_open(void)
+{
+	struct fb_var_screeninfo vi;
+	struct fb_fix_screeninfo fi;
+	void *m;
+	g_fbfd = open("/dev/fb0", O_RDWR);
+	if(g_fbfd < 0) return -1;
+	memset(&vi, 0, sizeof(vi));
+	if(ioctl(g_fbfd, FBIOGET_VSCREENINFO, &vi) < 0) return -2;
+	if(vi.xres != FB_W || vi.yres != FB_H || vi.bits_per_pixel != 32) {
+		vi.xres = FB_W; vi.yres = FB_H;
+		vi.xres_virtual = FB_W; vi.yres_virtual = FB_H;
+		vi.bits_per_pixel = 32;
+		ioctl(g_fbfd, FBIOPUT_VSCREENINFO, &vi);
+		memset(&vi, 0, sizeof(vi));
+		ioctl(g_fbfd, FBIOGET_VSCREENINFO, &vi);
+	}
+	if(ioctl(g_fbfd, FBIOGET_FSCREENINFO, &fi) < 0) return -3;
+	g_fbw = (int)vi.xres;
+	g_fbh = (int)vi.yres;
+	g_fbbpp = (int)vi.bits_per_pixel;
+	g_fbstride = (int)(fi.line_length ? fi.line_length : (unsigned)(g_fbw * (g_fbbpp / 8)));
+	m = mmap(NULL, (size_t)g_fbstride * g_fbh, PROT_READ | PROT_WRITE, MAP_SHARED, g_fbfd, 0);
+	if(m == MAP_FAILED) return -4;
+	g_fb = (unsigned char *)m;
+	return 0;
+}
+
+static void layout(void)
+{
+	int sw = (int)g_fw, sh = (int)g_fh, i;
+	if(!sw || !sh) { sw = 256; sh = 224; }
+	if(g_scale > 0) {
+		g_dw = sw * g_scale / 100;
+		g_dh = sh * g_scale / 100;
+	} else {
+		/* fit inside the panel, keep aspect, integer step when it helps */
+		int two = (sw * 2 <= g_fbw && sh * 2 <= g_fbh);
+		if(two) { g_dw = sw * 2; g_dh = sh * 2; }
+		else { g_dw = g_fbw; g_dh = sh * g_fbw / sw; }
+		if(g_dh > g_fbh) { g_dh = g_fbh; g_dw = sw * g_fbh / sh; }
+	}
+	if(g_dw > g_fbw) g_dw = g_fbw;
+	if(g_dh > g_fbh) g_dh = g_fbh;
+	for(i = 0; i < g_dw; i++) g_xmap[i] = i * sw / g_dw;
+	for(i = 0; i < g_dh; i++) g_ymap[i] = i * sh / g_dh;
+	g_dx = (g_xoff >= 0) ? g_xoff : (g_fbw - g_dw) / 2;
+	g_dy = (g_yoff >= 0) ? g_yoff : (g_fbh - g_dh) / 2;
+}
+
+static void blit(void)
+{
+	int y, x;
+	uint32_t *row;
+	if(!g_fb || !g_have_frame) return;
+	for(y = 0; y < g_dh; y++) {
+		const uint32_t *src = g_frame + (size_t)g_ymap[y] * CORE_MAX_W;
+		int yy = g_dy + y;
+		if(yy < 0 || yy >= g_fbh) continue;
+		row = (uint32_t *)(g_fb + (size_t)yy * g_fbstride);
+		if(g_fbbpp != 32) {
+			uint16_t *r16 = (uint16_t *)row;
+			for(x = 0; x < g_dw; x++) {
+				uint32_t c = src[g_xmap[x]];
+				r16[g_dx + x] = (uint16_t)((((c >> 19) & 0x1f) << 11) | (((c >> 10) & 0x3f) << 5) | ((c >> 3) & 0x1f));
+			}
+			continue;
+		}
+		for(x = 0; x < g_dw; x++) row[g_dx + x] = src[g_xmap[x]];
+	}
+	{
+		int fd = open("/sys/kernel/screen_update/update", O_WRONLY);
+		if(fd >= 0) { if(write(fd, "1\n", 2) < 0) { /* ignore */ } close(fd); }
+	}
+}
+
+/* ---------- save ram ---------- */
+static char g_srmpath[512];
+
+static void sram_load(void)
+{
+	FILE *f;
+	void *mem = retro_get_memory_data(RETRO_MEMORY_SAVE_RAM);
+	size_t sz = retro_get_memory_size(RETRO_MEMORY_SAVE_RAM);
+	if(!mem || !sz || !g_srmpath[0]) return;
+	f = fopen(g_srmpath, "rb");
+	if(!f) return;
+	if(fread(mem, 1, sz, f) != sz) { /* short file is fine */ }
+	fclose(f);
+}
+
+static void sram_save(void)
+{
+	FILE *f;
+	void *mem = retro_get_memory_data(RETRO_MEMORY_SAVE_RAM);
+	size_t sz = retro_get_memory_size(RETRO_MEMORY_SAVE_RAM);
+	if(!mem || !sz || !g_srmpath[0]) return;
+	f = fopen(g_srmpath, "wb");
+	if(!f) return;
+	fwrite(mem, 1, sz, f);
+	fclose(f);
+}
+
+static void set_paths(const char *rom)
+{
+	const char *base = strrchr(rom, '/');
+	size_t n;
+	base = base ? base + 1 : rom;
+	n = strcspn(base, ".");
+	mkdir(g_sysdir, 0755);
+	mkdir(g_savedir, 0755);
+	snprintf(g_srmpath, sizeof(g_srmpath), "%s/%.*s.srm", g_savedir, (int)n, base);
+}
+
+static void logline(const char *s)
+{
+	char p[300];
+	FILE *f;
+	snprintf(p, sizeof(p), "%s/log.txt", g_sysdir);
+	f = fopen(p, "a");
+	if(!f) return;
+	fprintf(f, "%s\n", s);
+	fclose(f);
+}
+
+int main(int argc, char **argv)
+{
+	static struct retro_system_av_info av;
+	struct retro_game_info info;
+	const char *rom;
+	long frames = 0, i;
+	int rc;
+
+	if(argc < 2) {
+		fprintf(stderr, "usage: %s <rom> [--frames N] [--scale P] [--sysdir DIR]\n", argv[0]);
+		return 2;
+	}
+	rom = argv[1];
+	for(i = 2; i < argc; i++) {
+		if(!strcmp(argv[i], "--frames") && i + 1 < argc) frames = atol(argv[++i]);
+		else if(!strcmp(argv[i], "--scale") && i + 1 < argc) g_scale = atoi(argv[++i]);
+		else if(!strcmp(argv[i], "--sysdir") && i + 1 < argc) {
+			snprintf(g_sysdir, sizeof(g_sysdir), "%s", argv[++i]);
+			snprintf(g_savedir, sizeof(g_savedir), "%s/save", g_sysdir);
+		}
+	}
+
+	g_frame = calloc((size_t)CORE_MAX_W * CORE_MAX_H, 4);
+	if(!g_frame) return 3;
+
+	retro_set_environment(env_cb);
+	retro_set_video_refresh(video_refresh);
+	retro_set_audio_sample(audio_sample);
+	retro_set_audio_sample_batch(audio_batch);
+	retro_set_input_poll(input_poll_cb);
+	retro_set_input_state(input_state_cb);
+	retro_init();
+
+	{
+		FILE *f = fopen(rom, "rb");
+		long sz;
+		static void *buf;
+		if(!f) { fprintf(stderr, "cannot open %s\n", rom); logline("rom open failed"); return 4; }
+		fseek(f, 0, SEEK_END); sz = ftell(f); fseek(f, 0, SEEK_SET);
+		buf = malloc((size_t)sz);
+		if(!buf || fread(buf, 1, (size_t)sz, f) != (size_t)sz) { fclose(f); return 5; }
+		fclose(f);
+		memset(&info, 0, sizeof(info));
+		info.path = rom;
+		info.data = buf;
+		info.size = (size_t)sz;
+	}
+	if(!retro_load_game(&info)) {
+		fprintf(stderr, "core refused %s\n", rom);
+		logline("core refused rom");
+		return 6;
+	}
+	retro_get_system_av_info(&av);
+	set_paths(rom);
+	printf("core=%s rom=%s %ux%u fps=%.3f\n", CORE_NAME, rom,
+	       av.geometry.base_width, av.geometry.base_height, av.timing.fps);
+
+	if(frames > 0) {
+		double t0 = now_ms();
+		for(i = 0; i < frames; i++) retro_run();
+		printf("ran %ld frames in %.0f ms (%.1f fps equivalent)\n",
+		       frames, now_ms() - t0, frames * 1000.0 / (now_ms() - t0));
+		rc = g_have_frame ? dump_ppm(rom, g_fw, g_fh) : -1;
+		sram_save();
+		retro_unload_game();
+		retro_deinit();
+		return rc == 0 ? 0 : 7;
+	}
+
+	/* ---------- interactive ---------- */
+	{
+		double frame_ms, acc, t0, lastsave, worst = 0;
+		unsigned long nfr = 0, skipped = 0;
+		int skip = 0;
+		char lb[128];
+
+		if(fb_open() != 0) { fprintf(stderr, "no framebuffer\n"); logline("fb open failed"); return 8; }
+		g_infd = open("/dev/input/event0", O_RDONLY | O_NONBLOCK);
+		layout();
+		sram_load();
+
+		snprintf(lb, sizeof(lb), "start %s %ux%u -> %dx%d at %d,%d fps=%.2f",
+			 rom, g_fw, g_fh, g_dw, g_dh, g_dx, g_dy, av.timing.fps);
+		logline(lb);
+
+		frame_ms = 1000.0 / (av.timing.fps > 1.0 ? av.timing.fps : 60.0);
+		t0 = now_ms();
+		acc = t0;
+		lastsave = t0;
+
+		for(;;) {
+			double tn = now_ms();
+			int quit;
+
+			if(tn - acc >= frame_ms - 1.0) {
+				double t1;
+				int64_t run_start;
+
+				/* quit on START+SELECT held together */
+				quit = ((g_joy >> EV_START) & 1) && ((g_joy >> EV_SELECT) & 1);
+
+				run_start = (int64_t)now_ms();
+				retro_run();
+				t1 = now_ms();
+				nfr++;
+				if(t1 - run_start > worst) worst = t1 - run_start;
+
+				if(!skip) {
+					if(g_fw != (unsigned)g_dw || g_fh != (unsigned)g_dh) layout();
+					blit();
+				} else skipped++;
+
+				/* adaptive: if a frame costs more than the budget, halve the rate */
+				if(t1 - run_start > frame_ms * 1.1) frame_ms = 1000.0 / 30.0;
+				else if(t1 - run_start < frame_ms * 0.5 && frame_ms > 1000.0 / 60.0) frame_ms = 1000.0 / 60.0;
+
+				acc += frame_ms;
+				if(now_ms() - acc > frame_ms * 4) acc = now_ms();
+				if(now_ms() - lastsave > 15000.0) { sram_save(); lastsave = now_ms(); }
+
+				if(quit) break;
+			} else {
+				input_poll_cb();
+				usleep(500);
+			}
+		}
+		sram_save();
+		snprintf(lb, sizeof(lb), "stop frames=%lu skipped=%lu worst=%.1fms avg=%.1fms",
+			 nfr, skipped, worst, (now_ms() - t0) / (double)(nfr ? nfr : 1));
+		logline(lb);
+	}
+	retro_unload_game();
+	retro_deinit();
+	return 0;
+}

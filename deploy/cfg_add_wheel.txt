@@ -1,0 +1,5 @@
+
+wheel=1
+wheelauto=1
+adcinv=1
+boost=300

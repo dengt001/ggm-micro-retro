@@ -1,0 +1,2 @@
+import socket,paramiko,subprocess
+ip=subprocess.check_output(['powershell','-NoProfile','-Command','(Get-NetIPAddress -AddressFamily IPv4 -InterfaceIndex 49).IPAddress'],text=True).strip();s=socket.socket();s.bind((ip,0));s.connect(('169.254.215.100',22));t=paramiko.Transport(s);t.start_client();t.auth_none('root');c=t.open_session();c.exec_command('ls -l /proc/294/fd; cat /sys/class/graphics/fb0/virtual_size; cat /sys/class/graphics/fb0/bits_per_pixel');print(c.makefile().read().decode());print(c.makefile_stderr().read().decode());t.close()

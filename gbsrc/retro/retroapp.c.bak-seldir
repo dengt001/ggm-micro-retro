@@ -1,0 +1,2069 @@
+/* retroapp - minimal libretro host for the Game Gear Micro (F1C100s).
+ *
+ * One host, several cores (compile-time): QuickNES for FC, Genesis Plus GX for MD.
+ *
+ *   retroapp <rom>                 interactive (built with -DINTERACTIVE=1)
+ *   retroapp <rom> --frames N      headless: run N frames, dump <rom>.ppm
+ *
+ * framebuffer: /dev/fb0 native mode (240x240x32, yres_virtual=480 double page).
+ *              The panel mode is NEVER rewritten - forcing 256x238 blacks out
+ *              the LCD because the disp driver reprograms the panel timing.
+ * input:       /dev/input/event0 (evdev key events)
+ * save ram:    <sysdir>/save/<rom>.srm
+ */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <stdint.h>
+#include <zlib.h>
+#include <unistd.h>
+#include <time.h>
+#include <fcntl.h>
+#include <errno.h>
+#include <signal.h>
+#include <stdarg.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <linux/fb.h>
+#include <linux/input.h>
+#include <pthread.h>
+
+#include "libretro.h"
+
+#ifndef CORE_NAME
+#define CORE_NAME "CORE"
+#endif
+#ifndef CORE_MAX_W
+#define CORE_MAX_W 320
+#endif
+#ifndef CORE_MAX_H
+#define CORE_MAX_H 240
+#endif
+
+#define FB_W 240
+#define FB_H 240
+
+/* ---------- video ---------- */
+static uint32_t *g_frame;
+static unsigned g_fw, g_fh, g_pitch;
+static enum retro_pixel_format g_pixfmt = RETRO_PIXEL_FORMAT_0RGB1555;
+static int g_have_frame;
+static int g_scale = 0;      /* 0 = auto fit */
+static int g_xoff = -1, g_yoff = -1;
+
+static void video_refresh(const void *data, unsigned width, unsigned height, size_t pitch)
+{
+	if(!data) return;
+	if(width > CORE_MAX_W || height > CORE_MAX_H) return;  /* never record a size we cannot store */
+	g_fw = width;
+	g_fh = height;
+	g_pitch = (unsigned)pitch;
+	{
+		const uint8_t *src = (const uint8_t *)data;
+		unsigned y, x;
+		for(y = 0; y < height; y++) {
+			const uint8_t *row = src + (size_t)y * pitch;
+			uint32_t *dst = g_frame + (size_t)y * CORE_MAX_W;
+			if(g_pixfmt == RETRO_PIXEL_FORMAT_XRGB8888) {
+				memcpy(dst, row, (size_t)width * 4);
+			} else if(g_pixfmt == RETRO_PIXEL_FORMAT_RGB565) {
+				const uint16_t *s = (const uint16_t *)row;
+				for(x = 0; x < width; x++) {
+					uint16_t c = s[x];
+					dst[x] = (uint32_t)(((c >> 11) & 0x1f) << 19 | ((c >> 5) & 0x3f) << 10 | (c & 0x1f) << 3);
+				}
+			} else {
+				const uint16_t *s = (const uint16_t *)row;
+				for(x = 0; x < width; x++) {
+					uint16_t c = s[x];
+					dst[x] = (uint32_t)(((c >> 10) & 0x1f) << 19 | ((c >> 5) & 0x1f) << 11 | (c & 0x1f) << 3);
+				}
+			}
+		}
+	}
+	g_have_frame = 1;
+}
+
+static double now_ms(void);
+static void logline(const char *s);
+static void logf_(const char *fmt, ...);
+static void adump(const char *fmt, ...);
+static FILE *g_dg;
+
+/* A core dying silently tells us nothing, and that is exactly what GB/GBC/SMS
+ * did on hardware while running fine under qemu (which fixes up unaligned
+ * accesses). Record the signal and the faulting address before dying. */
+static const char *g_pstage = "start";
+
+static void fatal_sig(int sig, siginfo_t *si, void *uc)
+{
+	char b[240];
+	(void)uc;
+	int n = snprintf(b, sizeof(b), "FATAL sig=%d (%s) stage=%s addr=%p code=%d\n",
+	                 sig,
+	                 sig == SIGBUS ? "SIGBUS" : sig == SIGSEGV ? "SIGSEGV" :
+	                 sig == SIGILL ? "SIGILL" : sig == SIGFPE ? "SIGFPE" : "other",
+	                 g_pstage, si ? si->si_addr : (void *)0,
+	                 si ? si->si_code : -1);
+	if(n > 0) { if(write(2, b, (size_t)n) < 0) { /* ignore */ } }
+	_exit(128 + sig);
+}
+
+static void install_fatal_handlers(void)
+{
+	struct sigaction sa;
+	memset(&sa, 0, sizeof(sa));
+	sa.sa_sigaction = fatal_sig;
+	sa.sa_flags = SA_NODEFER | SA_SIGINFO;
+	sigaction(SIGBUS, &sa, NULL);
+	sigaction(SIGSEGV, &sa, NULL);
+	sigaction(SIGILL, &sa, NULL);
+	sigaction(SIGFPE, &sa, NULL);
+}
+
+/* ---------- runtime config ( /retro/retro.cfg ) ----------
+ * key=value per line, '#' starts a comment. Missing file or key = default.
+ *   audio=1        play sound (0 = skip ALSA entirely)
+ *   rate=0         output rate for ALSA; 0 keeps the core's native rate.
+ *                  A different rate makes alsa-lib resample, which costs CPU
+ *                  on this FPU-less chip, so 0 is normally the fastest.
+ *   frameskip=0    draw every (frameskip+1)-th frame
+ *   fps=0          pacing target; 0 uses the core's own fps
+ */
+/* The firmware has no /retro: the tree lives on the nande partition as
+ * /mnt/UDISK/system/retro, so the config has to be resolved from the system
+ * dir. A hardcoded "/retro/retro.cfg" never opened, which is why audio=0 and
+ * every other tunable was silently ignored. */
+static char g_sysdir[256] = "/mnt/UDISK/system/retro";
+
+static int cfg_get(const char *key, int def)
+{
+	char cpath[300];
+	FILE *f;
+	snprintf(cpath, sizeof(cpath), "%s/retro.cfg", g_sysdir);
+	f = fopen(cpath, "r");
+	char line[256];
+	int val = def;
+
+	if(!f) return def;
+	while(fgets(line, sizeof(line), f)) {
+		char *p = line, *eq;
+		size_t kl;
+		while(*p == ' ' || *p == '\t') p++;
+		if(*p == '#' || *p == '\n' || !*p) continue;
+		eq = strchr(p, '=');
+		if(!eq) continue;
+		kl = (size_t)(eq - p);
+		while(kl && (p[kl - 1] == ' ' || p[kl - 1] == '\t')) kl--;
+		if(strlen(key) == kl && !strncmp(p, key, kl)) val = atoi(eq + 1);
+	}
+	fclose(f);
+	return val;
+}
+
+/* string variant of cfg_get, used for the button remap table */
+static void cfg_str(const char *key, const char *def, char *out, int outn)
+{
+	char cpath[300], line[256];
+	FILE *f;
+	size_t kl;
+
+	snprintf(out, (size_t)outn, "%s", def);
+	snprintf(cpath, sizeof(cpath), "%s/retro.cfg", g_sysdir);
+	f = fopen(cpath, "r");
+	if(!f) return;
+	while(fgets(line, sizeof(line), f)) {
+		char *p = line, *eq, *v;
+		while(*p == ' ' || *p == '\t') p++;
+		if(*p == '#' || *p == '\n' || !*p) continue;
+		eq = strchr(p, '=');
+		if(!eq) continue;
+		kl = (size_t)(eq - p);
+		while(kl && (p[kl - 1] == ' ' || p[kl - 1] == '\t')) kl--;
+		if(strlen(key) != kl || strncmp(p, key, kl)) continue;
+		v = eq + 1;
+		while(*v == ' ' || *v == '\t') v++;
+		{
+			char *e = v + strlen(v);
+			while(e > v && (e[-1] == '\n' || e[-1] == '\r' || e[-1] == ' ' || e[-1] == '\t')) e--;
+			*e = 0;
+		}
+		snprintf(out, (size_t)outn, "%s", v);
+	}
+	fclose(f);
+}
+
+/* ---------- audio (ALSA client API + writer thread) ----------
+ * The firmware ships musl-built libasound.so.2 (the stock app uses it) and no
+ * OSS /dev/dsp. Hand-rolling the kernel PCM ABI was a dead end - the driver
+ * rejected every self-built hw_params - so alsa-lib 1.2.11 is built for
+ * arm-linux-musleabi and linked statically (device libc is an old musl without
+ * time64 symbols, so a dynamic core binary cannot run there).
+ *
+ * snd_pcm_writei blocks once the ring is full; doing that from inside
+ * retro_run() throttled the core to ~50fps (GB was 117fps before). So the core
+ * only appends to a lock-protected ring and a writer thread feeds the PCM. */
+typedef struct _snd_pcm snd_pcm_t;
+
+extern int snd_pcm_open(snd_pcm_t **pcm, const char *name, int stream, int mode);
+extern int snd_pcm_set_params(snd_pcm_t *pcm, int format, int access, unsigned channels,
+                              unsigned rate, int soft_resample, unsigned latency);
+extern int snd_pcm_hw_params_any(snd_pcm_t *pcm, void *p);
+extern int snd_pcm_hw_params_set_access(snd_pcm_t *pcm, void *p, int access);
+extern int snd_pcm_hw_params_set_format(snd_pcm_t *pcm, void *p, int format);
+extern int snd_pcm_hw_params_set_channels(snd_pcm_t *pcm, void *p, unsigned ch);
+extern int snd_pcm_hw_params_set_rate_near(snd_pcm_t *pcm, void *p, unsigned *rate, int *dir);
+extern int snd_pcm_hw_params_set_period_size_near(snd_pcm_t *pcm, void *p, unsigned long *v, int *dir);
+extern int snd_pcm_hw_params_set_buffer_size_near(snd_pcm_t *pcm, void *p, unsigned long *v);
+extern int snd_pcm_hw_params(snd_pcm_t *pcm, void *p);
+extern int snd_pcm_prepare(snd_pcm_t *pcm);
+
+extern long snd_pcm_writei(snd_pcm_t *pcm, const void *buf, unsigned long size);
+extern int snd_pcm_recover(snd_pcm_t *pcm, int err, int silent);
+extern int snd_pcm_drain(snd_pcm_t *pcm);
+extern long snd_pcm_avail_update(snd_pcm_t *pcm);
+extern int snd_pcm_close(snd_pcm_t *pcm);
+extern const char *snd_strerror(int errnum);
+
+#define PCM_PLAYBACK    0
+#define PCM_FMT_S16_LE  2
+#define PCM_ACC_RW_I    3
+
+static snd_pcm_t *g_pcm;
+static unsigned long g_aud_write, g_aud_drop, g_aud_fail;
+
+/* ring: 16384 stereo frames (~370ms at 44.1k) */
+#define RING_F      16384u
+#define RING_MASK   (RING_F - 1u)
+#define AUD_CHUNK   1024u
+
+static int16_t g_ring[RING_F * 2];
+static volatile unsigned g_rw, g_rr;          /* free running frame counters */
+static pthread_mutex_t g_amx = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  g_acv = PTHREAD_COND_INITIALIZER;
+static pthread_t g_athr;
+static volatile int g_arun;
+static int16_t g_stage[256 * 2];
+static unsigned g_stage_n;
+static int cfg_audio = 1, cfg_skip, cfg_rate, cfg_fps, cfg_stretch, cfg_vol = 50;
+static size_t audio_batch(const int16_t *d, size_t n);
+static size_t audio_batch_raw(const int16_t *d, size_t n);
+
+static void *audio_thread(void *arg)
+{
+	static int16_t buf[AUD_CHUNK * 2];
+	(void)arg;
+	for(;;) {
+		unsigned avail, take, i;
+		long rc;
+
+		pthread_mutex_lock(&g_amx);
+		while(g_arun && g_rw == g_rr) pthread_cond_wait(&g_acv, &g_amx);
+		if(!g_arun) { pthread_mutex_unlock(&g_amx); break; }
+		avail = g_rw - g_rr;
+		take = avail > AUD_CHUNK ? AUD_CHUNK : avail;
+		for(i = 0; i < take; i++) {
+			unsigned k = ((g_rr + i) & RING_MASK) * 2;
+			buf[i * 2] = g_ring[k];
+			buf[i * 2 + 1] = g_ring[k + 1];
+		}
+		g_rr += take;
+		pthread_mutex_unlock(&g_amx);
+
+		rc = snd_pcm_writei(g_pcm, buf, take);
+		if(rc < 0) {
+			if(snd_pcm_recover(g_pcm, (int)rc, 1) < 0) g_aud_fail++;
+		} else if((unsigned)rc < take) g_aud_drop += take - (unsigned)rc;
+	}
+	return NULL;
+}
+
+/* ---------- mixer (volume + amp switches) ----------
+ * On this hardware the DAC gain control "dac digital volume" comes up at 0,
+ * which is silence even though the PCM stream is fine. Turn every playback
+ * volume up and close every amp/mute switch on open. */
+typedef struct _snd_mixer snd_mixer_t;
+typedef struct _snd_mixer_elem snd_mixer_elem_t;
+typedef struct _snd_mixer_selem_id snd_mixer_selem_id_t;
+
+extern int snd_mixer_open(snd_mixer_t **mixer, int mode);
+extern int snd_mixer_attach(snd_mixer_t *mixer, const char *name);
+extern int snd_mixer_selem_register(snd_mixer_t *mixer, void *options, void **classp);
+extern int snd_mixer_load(snd_mixer_t *mixer);
+extern void snd_mixer_free(snd_mixer_t *mixer);
+extern int snd_mixer_close(snd_mixer_t *mixer);
+extern snd_mixer_elem_t *snd_mixer_first_elem(snd_mixer_t *mixer);
+extern snd_mixer_elem_t *snd_mixer_elem_next(snd_mixer_elem_t *elem);
+extern int snd_mixer_elem_get_type(snd_mixer_elem_t *elem);
+extern void snd_mixer_selem_get_id(snd_mixer_elem_t *element, snd_mixer_selem_id_t *id);
+extern int snd_mixer_selem_id_malloc(snd_mixer_selem_id_t **ptr);
+extern void snd_mixer_selem_id_free(snd_mixer_selem_id_t *obj);
+extern const char *snd_mixer_selem_id_get_name(const snd_mixer_selem_id_t *obj);
+extern int snd_mixer_selem_has_playback_volume(snd_mixer_elem_t *elem);
+extern int snd_mixer_selem_has_playback_switch(snd_mixer_elem_t *elem);
+extern int snd_mixer_selem_get_playback_volume_range(snd_mixer_elem_t *elem, long *lo, long *hi);
+extern int snd_mixer_selem_get_playback_volume(snd_mixer_elem_t *elem, int ch, long *v);
+extern int snd_mixer_selem_set_playback_volume_all(snd_mixer_elem_t *elem, long v);
+extern int snd_mixer_selem_get_playback_switch(snd_mixer_elem_t *elem, int ch, int *v);
+extern int snd_mixer_selem_set_playback_switch_all(snd_mixer_elem_t *elem, int v);
+
+/* ---------- mixer (named and explicit) ----------
+ * This vendor codec bakes the polarity into the control name:
+ *   "dac: left mute", "dac: left mixer mute: left dac", ...
+ *                    1 = muted (no audio), 0 = passes audio
+ *   "dac: left chanel en", "External Speaker", "head phone power", "... en"
+ *                    1 = on, 0 = off
+ * The first version drove every playback switch to 1. That did power the
+ * amplifiers, but it also put every "mute" control to 1, so the PCM stream
+ * stayed perfect and the speaker stayed silent. Now mutes go to 0 and enables
+ * to 1, by name, and every change lands in the log. */
+#define AUD_ROUTE_HP   0
+#define AUD_ROUTE_SPK  1
+#define AUD_ROUTE_BOTH 2
+
+static snd_mixer_t *g_mx;
+static unsigned g_audrate = 44100;
+static unsigned g_outrate = 48000;
+static int g_cardidx = -1;
+static char g_cardname[64] = "none";
+static int16_t rs_prev[2], rs_cur[2];
+static uint64_t rs_acc;
+
+/* snd_mixer_selem_get_id() fills a caller-owned id: passing the element alone
+ * (as the first attempt did) leaves the id pointer uninitialised and
+ * alsa-lib aborts on its own assertion. One id buffer is enough, it is only
+ * used for name lookup. */
+static snd_mixer_selem_id_t *g_mxid;
+
+static const char *mx_name(snd_mixer_elem_t *e)
+{
+	if(!g_mxid || !e) return NULL;
+	snd_mixer_selem_get_id(e, g_mxid);
+	return snd_mixer_selem_id_get_name(g_mxid);
+}
+
+static snd_mixer_elem_t *mx_find(const char *name)
+{
+	snd_mixer_elem_t *e;
+
+	if(!g_mx) return NULL;
+	for(e = snd_mixer_first_elem(g_mx); e; e = snd_mixer_elem_next(e)) {
+		const char *n = mx_name(e);
+		if(n && !strcmp(n, name)) return e;
+	}
+	return NULL;
+}
+
+static int mx_sw(const char *name, int val)
+{
+	snd_mixer_elem_t *e = mx_find(name);
+	int cur = -1;
+
+	if(!e || !snd_mixer_selem_has_playback_switch(e)) {
+		logf_("mixer: sw '%s' not found, want %d", name, val);
+		return 0;
+	}
+	snd_mixer_selem_get_playback_switch(e, 0, &cur);
+	if(cur != val) snd_mixer_selem_set_playback_switch_all(e, val);
+	logf_("mixer: sw '%s' %d -> %d", name, cur, val);
+	return 1;
+}
+
+static int mx_sw2(const char *a, const char *b, int val)
+{
+	if(mx_find(a)) return mx_sw(a, val);
+	if(b && mx_find(b)) return mx_sw(b, val);
+	logf_("mixer: sw '%s' not found, want %d", a, val);
+	return 0;
+}
+
+static int mx_vol(const char *name, long val)
+{
+	snd_mixer_elem_t *e = mx_find(name);
+	long lo = 0, hi = 0, cur = -1;
+
+	if(!e || !snd_mixer_selem_has_playback_volume(e)) {
+		logf_("mixer: vol '%s' not found, want %ld", name, val);
+		return 0;
+	}
+	snd_mixer_selem_get_playback_volume_range(e, &lo, &hi);
+	if(val < lo) val = lo;
+	if(val > hi) val = hi;
+	snd_mixer_selem_get_playback_volume(e, 0, &cur);
+	if(cur != val) snd_mixer_selem_set_playback_volume_all(e, val);
+	logf_("mixer: vol '%s' %ld -> %ld (range %ld..%ld)", name, cur, val, lo, hi);
+	return 1;
+}
+
+/* The DAC feeds its own output mixer; the speaker leg is fed from that same
+ * mixer, the headphone leg straight from the DAC. Which leg actually reaches
+ * the tiny loudspeaker is board specific, so both can be driven at once and
+ * the first boot picks the audible one. */
+static void audio_route(int mode)
+{
+	int hp = (mode != AUD_ROUTE_SPK);
+	int spk = (mode != AUD_ROUTE_HP);
+
+	mx_sw2("dac: left chanel en", "dac: left chanle en", 1);
+	mx_sw("dac: right chanel en", 1);
+	mx_sw("dac: left analog output mixer en", 1);
+	mx_sw("dac: right analog output mixer en", 1);
+	mx_sw("head phone power", hp ? 1 : 0);
+	mx_sw("External Speaker", spk ? 1 : 0);
+	mx_sw("SPK_L Mux Left Mixer en", spk ? 1 : 0);
+	mx_sw("SPK_R Mux Right Mixer en", spk ? 1 : 0);
+}
+
+
+static int mix_open(void)
+{
+	snd_mixer_t *mx = NULL;
+	int rc;
+	if((rc = snd_mixer_open(&mx, 0)) < 0) { logf_("mixer: open failed rc=%d", rc); return -1; }
+	if((rc = snd_mixer_attach(mx, "hw:0")) < 0) { logf_("mixer: attach failed rc=%d", rc); snd_mixer_close(mx); return -1; }
+	snd_mixer_selem_register(mx, NULL, NULL);
+	if((rc = snd_mixer_load(mx)) < 0) logf_("mixer: load rc=%d", rc);
+	g_mx = mx;
+	if(!g_mxid && snd_mixer_selem_id_malloc(&g_mxid) < 0) g_mxid = NULL;
+	return 0;
+}
+
+/* Route matched to a known-good F1C100s (sun3iw1) internal-codec playback
+ * setup: both DACs feed the output mixer, overall DAC mute off, HP straight
+ * from the DAC, no leg cross-feed, volumes at max.
+ *
+ * Naming polarity on this vendor driver: the per-source "mixer mute: X"
+ * switches are source-connect switches - On(1) means that source is added to
+ * the output mixer (the word "mute" in the name is misleading). Only the
+ * plain "dac: left/right mute" is a real DAC mute (0 = unmuted). */
+static void mix_route_good(void)
+{
+	/* DAC channels enabled */
+	mx_sw2("dac: left chanel en", "dac: left chanle en", 1);
+	mx_sw("dac: right chanel en", 1);
+	/* DAC -> output mixer enables */
+	mx_sw("dac: left analog output mixer en", 1);
+	mx_sw("dac: right analog output mixer en", 1);
+	/* real DAC mute: off */
+	mx_sw("dac: left mute", 0);
+	mx_sw("dac: right mute", 0);
+	/* connect both DACs into each output mixer */
+	mx_sw("dac: left mixer mute: left dac", 1);
+	mx_sw("dac: left mixer mute: right dac", 1);
+	mx_sw("dac: right mixer mute: left dac", 1);
+	mx_sw("dac: right mixer mute: right dac", 1);
+	/* keep other analog sources out of the playback mixer */
+	mx_sw("dac: left mixer mute: FM", 0);
+	mx_sw("dac: left mixer mute: linein", 0);
+	mx_sw("dac: left mixer mute: mic", 0);
+	mx_sw("dac: right mixer mute: FM", 0);
+	mx_sw("dac: right mixer mute: linein", 0);
+	mx_sw("dac: right mixer mute: mic", 0);
+	/* no cross-feed between the two HP legs */
+	mx_sw("dac: left hpout to right hpout", 0);
+	mx_sw("dac: right hpout to left hpout", 0);
+	/* HP leg straight from the DAC */
+	mx_sw("hp left source select: 0-dac, 1-mixer", 0);
+	mx_sw("hp right source select: 0-dac, 1-mixer", 0);
+	mx_sw("head phone power", 1);
+	mx_sw("Headphone", 1);
+	/* speaker leg, best effort on this board variant */
+	mx_sw("External Speaker", 1);
+	mx_sw("SPK_L Mux Left Mixer en", 1);
+	mx_sw("SPK_R Mux Right Mixer en", 1);
+	mx_vol("dac digital volume", 63);
+	mx_vol("head phone volume", 63);
+}
+
+static void mix_dump(const char *tag)
+{
+	snd_mixer_t *mx = NULL;
+	snd_mixer_elem_t *e;
+	if(snd_mixer_open(&mx, 0) < 0) { adump("dump: open fail"); return; }
+	if(snd_mixer_attach(mx, "hw:0") < 0) { adump("dump: attach fail"); snd_mixer_close(mx); return; }
+	snd_mixer_selem_register(mx, NULL, NULL);
+	snd_mixer_load(mx);
+	if(!g_mxid && snd_mixer_selem_id_malloc(&g_mxid) < 0) g_mxid = NULL;
+	adump("=== mixer %s ===", tag);
+	for(e = snd_mixer_first_elem(mx); e; e = snd_mixer_elem_next(e)) {
+		char line[220]; int o=0;
+		const char *n; int sw=-1; long v=0,lo=0,hi=0;
+		snd_mixer_selem_get_id(e, g_mxid);
+		n = snd_mixer_selem_id_get_name(g_mxid);
+		o += snprintf(line+o, sizeof(line)-o, "%-40s", n?n:"?");
+		if(snd_mixer_selem_has_playback_switch(e)) {
+			snd_mixer_selem_get_playback_switch(e, 0, &sw);
+			o += snprintf(line+o, sizeof(line)-o, " sw=%d", sw);
+		}
+		if(snd_mixer_selem_has_playback_volume(e)) {
+			snd_mixer_selem_get_playback_volume_range(e, &lo, &hi);
+			snd_mixer_selem_get_playback_volume(e, 0, &v);
+			o += snprintf(line+o, sizeof(line)-o, " vol=%ld[%ld..%ld]", v, lo, hi);
+		}
+		adump("%s", line);
+	}
+	snd_mixer_close(mx);
+}
+
+static void audio_mixer_init(void)
+{
+	if(mix_open() < 0) return;
+
+	/* Every playback switch is set explicitly in mix_route_good(); do not
+	 * blindly flip controls by name - the per-source "mixer mute: dac"
+	 * switches are source connects and must stay On. */
+	mix_route_good();
+	snd_mixer_handle_events(g_mx);
+	logf_("mixer: done");
+}
+
+/* Stock-identical manual hw_params: open with NO_AUTO_RESAMPLE|NO_SOFTVOL,
+ * S16_LE, interleaved, stereo, period 200 / buffer 1600. The old sunxi codec
+ * driver does not reliably honour the generic snd_pcm_set_params() defaults
+ * (plug/softvol layer + latency-derived period), so mirror the firmware app. */
+static snd_pcm_t *open_stock_pcm(const char *dev, unsigned want, unsigned *got_rate)
+{
+	snd_pcm_t *pcm = NULL;
+	unsigned char hwbuf[1024] __attribute__((aligned(16)));
+	void *hw = hwbuf;
+	unsigned rate = want, per = 200, buf = 1600;
+	int dir = 0, rc;
+
+	rc = snd_pcm_open(&pcm, dev, PCM_PLAYBACK, 0x90000);
+	if(rc < 0) { logf_("audio: open %s rc=%d", dev, rc); return NULL; }
+	memset(hwbuf, 0, sizeof(hwbuf));
+	if((rc = snd_pcm_hw_params_any(pcm, hw)) < 0) { logf_("audio: any %s rc=%d", dev, rc); goto bad; }
+	if((rc = snd_pcm_hw_params_set_access(pcm, hw, PCM_ACC_RW_I)) < 0) { logf_("audio: acc rc=%d", rc); goto bad; }
+	if((rc = snd_pcm_hw_params_set_format(pcm, hw, PCM_FMT_S16_LE)) < 0) { logf_("audio: fmt rc=%d", rc); goto bad; }
+	if((rc = snd_pcm_hw_params_set_channels(pcm, hw, 2)) < 0) { logf_("audio: ch rc=%d", rc); goto bad; }
+	if((rc = snd_pcm_hw_params_set_rate_near(pcm, hw, &rate, &dir)) < 0) { logf_("audio: rate rc=%d", rc); goto bad; }
+	if((rc = snd_pcm_hw_params_set_period_size_near(pcm, hw, &per, &dir)) < 0) { logf_("audio: per rc=%d", rc); goto bad; }
+	if((rc = snd_pcm_hw_params_set_buffer_size_near(pcm, hw, &buf)) < 0) { logf_("audio: buf rc=%d", rc); goto bad; }
+	if((rc = snd_pcm_hw_params(pcm, hw)) < 0) { logf_("audio: hw_params rc=%d", rc); goto bad; }
+	if(got_rate) *got_rate = rate;
+	logf_("audio: %s ok rate=%u per=%lu buf=%lu", dev, rate, per, buf);
+	return pcm;
+bad:
+	snd_pcm_close(pcm);
+	return NULL;
+}
+
+static void audio_open(unsigned core_rate)
+{
+	static const char *devs[5];
+	char d0[32], d1[32];
+	static const unsigned rates[] = { 48000, 44100, 32000, 22050, 0 };
+	unsigned want;
+	int di, ri;
+
+	g_audrate = core_rate ? core_rate : 44100;
+	snprintf(d0, sizeof(d0), "hw:%d,0", g_cardidx >= 0 ? g_cardidx : 0);
+	snprintf(d1, sizeof(d1), "hw:%d,0", g_cardidx == 0 ? 1 : 0);
+	devs[0] = d0;
+	devs[1] = d1;
+	devs[2] = "default";
+	devs[3] = "plughw:0,0";
+	devs[4] = NULL;
+	g_outrate = 0;
+	for(di = 0; devs[di] && !g_pcm; di++) {
+		for(ri = 0; rates[ri]; ri++) {
+			unsigned got = 0;
+
+			want = cfg_rate > 0 ? (unsigned)cfg_rate : rates[ri];
+			g_pcm = open_stock_pcm(devs[di], want, &got);
+			if(g_pcm) { g_outrate = got ? got : want; break; }
+		}
+	}
+	if(!g_pcm || !g_outrate) { logf_("audio: no working device"); g_pcm = NULL; return; }
+	g_audrate = core_rate ? core_rate : g_outrate;
+	g_rw = g_rr = 0;
+	g_stage_n = 0;
+	rs_acc = 0;
+	rs_prev[0] = rs_prev[1] = rs_cur[0] = rs_cur[1] = 0;
+	g_arun = 1;
+	if(pthread_create(&g_athr, NULL, audio_thread, NULL) != 0) {
+		logf_("audio: thread failed, writing inline");
+		g_arun = 0;
+	}
+	if(!getenv("NOMIX")) audio_mixer_init();
+	else logf_("audio: mixer init skipped (NOMIX)");
+}
+
+static void beep(unsigned hz, int ms)
+{
+	static int16_t buf[256 * 2];
+	unsigned rate = g_audrate ? g_audrate : 44100;
+	uint64_t phase = 0, step = ((uint64_t)hz << 32) / rate;
+	int total = (int)((uint64_t)rate * (unsigned)ms / 1000), done = 0;
+
+	if(!g_pcm) return;
+	while(done < total) {
+		int n = total - done > 256 ? 256 : total - done, i;
+		for(i = 0; i < n; i++) {
+			phase += step;
+			buf[i * 2] = buf[i * 2 + 1] = (phase & 0x80000000ull) ? 12000 : -12000;
+		}
+		(void)audio_batch(buf, (size_t)n);
+		usleep((unsigned)((uint64_t)n * 1000000ull / rate));
+		done += n;
+	}
+}
+
+static int pick_card(void)
+{
+	FILE *f = fopen("/proc/asound/cards", "r");
+	char line[256];
+	int best = -1, bestscore = 99;
+
+	if(!f) { adump("cards: <missing>"); g_cardidx = 0; return 0; }
+	while(fgets(line, sizeof(line), f)) {
+		int idx;
+		char nm[64];
+
+		nm[0] = 0;
+		if(sscanf(line, " %d [ %63[^]] ]", &idx, nm) == 2) {
+			int sc = 5;
+			size_t n = strlen(nm);
+			while(n && nm[n - 1] == ' ') nm[--n] = 0;
+			if(strstr(nm, "nau")) sc = 0;
+			else if(strstr(nm, "daudio")) sc = 1;
+			else if(strstr(nm, "codec")) sc = 2;
+			adump("card %d = '%s' score=%d", idx, nm, sc);
+			if(sc < bestscore) { bestscore = sc; best = idx; snprintf(g_cardname, sizeof(g_cardname), "%s", nm); }
+		}
+	}
+	fclose(f);
+	if(best < 0) { best = 0; snprintf(g_cardname, sizeof(g_cardname), "fallback"); }
+	g_cardidx = best;
+	adump("card pick = %d '%s'", g_cardidx, g_cardname);
+	return g_cardidx;
+}
+
+static void adump(const char *fmt, ...)
+{
+	char b[1024];
+	va_list ap;
+
+	if(!g_dg) return;
+	va_start(ap, fmt);
+	vsnprintf(b, sizeof(b), fmt, ap);
+	va_end(ap);
+	fprintf(g_dg, "%s\n", b);
+	fflush(g_dg);
+}
+
+static void dump_file2(const char *path)
+{
+	char line[512];
+	FILE *f = fopen(path, "r");
+
+	if(!f) { adump("%s <missing>", path); return; }
+	while(fgets(line, sizeof(line), f)) {
+		size_t n = strlen(line);
+		while(n && (line[n - 1] == '\n' || line[n - 1] == '\r')) line[--n] = 0;
+		if(n) adump("%s: %s", path, line);
+	}
+	fclose(f);
+}
+
+static void dump_codec_regs(const char *tag)
+{
+	static const unsigned long base = 0x01c23c00ul;
+	const unsigned long page = 0x1000;
+	unsigned long pbase = base & ~(page - 1);
+	unsigned off = (unsigned)(base - pbase);
+	int fd = open("/dev/mem", O_RDONLY | O_SYNC);
+	volatile unsigned char *m;
+	int i;
+
+	if(fd < 0) { adump("regs %s: /dev/mem open failed errno=%d", tag, errno); return; }
+	m = mmap(NULL, page, PROT_READ, MAP_SHARED, fd, (off_t)pbase);
+	if(m == MAP_FAILED) { adump("regs %s: mmap failed errno=%d", tag, errno); close(fd); return; }
+	for(i = 0; i < 0x9c; i += 32) {
+		int j, lim = i + 32;
+		char line[512];
+		int n = 0;
+
+		if(lim > 0x9c) lim = 0x9c;
+		for(j = i; j < lim; j += 4) {
+			unsigned v = 0;
+			memcpy(&v, (const void *)(m + off + j), 4);
+			n += snprintf(line + n, sizeof(line) - (size_t)n, "%02x=%08x ", j, v);
+		}
+		adump("regs %s: %s", tag, line);
+	}
+	munmap((void *)m, page);
+	close(fd);
+}
+
+static void tone_write(snd_pcm_t *pcm, unsigned rate, unsigned hz, int ms)
+{
+	static int16_t buf[512 * 2];
+	uint64_t phase = 0, step = ((uint64_t)hz << 32) / (rate ? rate : 44100);
+	int total = (int)((uint64_t)(rate ? rate : 44100) * (unsigned)ms / 1000), done = 0;
+
+	if(!pcm) return;
+	while(done < total) {
+		int n = total - done > 512 ? 512 : total - done, i;
+		for(i = 0; i < n; i++) {
+			phase += step;
+			buf[i * 2] = buf[i * 2 + 1] = (phase & 0x80000000ull) ? 30000 : -30000;
+		}
+		if(snd_pcm_writei(pcm, buf, (unsigned long)n) < 0) break;
+		done += n;
+	}
+}
+
+static void play_tone(snd_pcm_t *pcm, unsigned rate, unsigned hz, int ms)
+{
+	tone_write(pcm, rate, hz, ms);
+	snd_pcm_drain(pcm);
+}
+
+static snd_pcm_t *pcm_open_stock_r(const char *dev, unsigned want);
+
+/* one sustained playback session; capture DAPM state + regs + mixer mid-stream */
+static void cli_rate_session(unsigned rate, const char *tag)
+{
+	snd_pcm_t *pcm = pcm_open_stock_r("default", rate);
+	int k;
+
+	if(!pcm) { adump("%s: open failed rate=%u", tag, rate); return; }
+	adump("%s: sustained 1kHz @%u", tag, rate);
+	for(k = 0; k < 12; k++) {
+		tone_write(pcm, rate, 1000, 200);
+		if(k == 5) {
+			dump_file2("/sys/kernel/debug/asoc/audiocodec/1c23c00.codec/dapm/Playback");
+			dump_codec_regs(tag);
+			if(g_mx) mix_dump(tag);
+		}
+		usleep(180000);
+	}
+	snd_pcm_drain(pcm);
+	snd_pcm_close(pcm);
+}
+
+static snd_pcm_t *pcm_open_rate(const char *dev, unsigned rate)
+{
+	snd_pcm_t *pcm = NULL;
+	int rc;
+
+	if(snd_pcm_open(&pcm, dev, PCM_PLAYBACK, 0) < 0) { adump("open %s failed", dev); return NULL; }
+	rc = snd_pcm_set_params(pcm, PCM_FMT_S16_LE, PCM_ACC_RW_I, 2, rate, 1, 120000);
+	if(rc < 0) { adump("params %s %u failed rc=%d", dev, rate, rc); snd_pcm_close(pcm); return NULL; }
+	return pcm;
+}
+
+/* ---- stock-identical PCM setup: "default", 48k, S16, 2ch, period 200, buffer 1600 ---- */
+static snd_pcm_t *pcm_open_stock_r(const char *dev, unsigned want)
+{
+	snd_pcm_t *pcm = NULL;
+	unsigned char hwbuf[1024] __attribute__((aligned(16)));
+	void *hw = hwbuf;
+	unsigned rate = want ? want : 48000;
+	unsigned long per = 200, buf = 1600;
+	int dir = 0, rc;
+
+	rc = snd_pcm_open(&pcm, dev, PCM_PLAYBACK, 0x90000);
+	if(rc < 0) { adump("stk: open %s rc=%d", dev, rc); return NULL; }
+	memset(hwbuf, 0, sizeof(hwbuf));
+	if((rc = snd_pcm_hw_params_any(pcm, hw)) < 0) { adump("stk: any rc=%d", rc); goto bad; }
+	if((rc = snd_pcm_hw_params_set_access(pcm, hw, PCM_ACC_RW_I)) < 0) { adump("stk: acc rc=%d", rc); goto bad; }
+	if((rc = snd_pcm_hw_params_set_format(pcm, hw, PCM_FMT_S16_LE)) < 0) { adump("stk: fmt rc=%d", rc); goto bad; }
+	if((rc = snd_pcm_hw_params_set_channels(pcm, hw, 2)) < 0) { adump("stk: ch rc=%d", rc); goto bad; }
+	if((rc = snd_pcm_hw_params_set_rate_near(pcm, hw, &rate, &dir)) < 0) { adump("stk: rate rc=%d", rc); goto bad; }
+	if((rc = snd_pcm_hw_params_set_period_size_near(pcm, hw, &per, &dir)) < 0) { adump("stk: per rc=%d", rc); goto bad; }
+	if((rc = snd_pcm_hw_params_set_buffer_size_near(pcm, hw, &buf)) < 0) { adump("stk: buf rc=%d", rc); goto bad; }
+	if((rc = snd_pcm_hw_params(pcm, hw)) < 0) { adump("stk: params rc=%d", rc); goto bad; }
+	adump("stk: ok dev=%s rate=%u per=%lu buf=%lu", dev, rate, per, buf);
+	return pcm;
+bad:
+	snd_pcm_close(pcm);
+	return NULL;
+}
+
+/* rhythmic 1kHz beeps, impossible to miss */
+static void tone_rhythm(snd_pcm_t *pcm, unsigned rate, unsigned hz)
+{
+	int k;
+	for(k = 0; k < 6; k++) {
+		play_tone(pcm, rate, hz, 700);
+		usleep(400000);
+	}
+}
+
+static void audio_sweep(void)
+{
+	char p[300];
+	FILE *f;
+	snd_pcm_t *pcm;
+	int k;
+
+	snprintf(p, sizeof(p), "%s/audio_diag", g_sysdir);
+	f = fopen(p, "r");
+	if(!f) return;
+	fclose(f);
+	snprintf(p, sizeof(p), "%s/audio_diag.txt", g_sysdir);
+	g_dg = fopen(p, "w");
+	if(!g_dg) return;
+
+	adump("RATE44 start");
+	dump_file2("/proc/asound/cards");
+	pick_card();
+	dump_codec_regs("idle");
+	pcm = pcm_open_stock_r("hw:0,0", 44100);
+	if(!pcm) { adump("44: open failed"); fclose(g_dg); g_dg = NULL; return; }
+	dump_codec_regs("params44");
+	for(k = 0; k < 3; k++) {
+		adump("44: tone 1kHz 4s  #%d", k);
+		dump_codec_regs("pre-tone");
+		play_tone(pcm, 44100, 1000, 4000);
+		dump_codec_regs("post-tone");
+		adump("44: silence 3s #%d", k);
+		sleep(3);
+	}
+	snd_pcm_close(pcm);
+	adump("RATE44 done");
+	fclose(g_dg);
+	g_dg = NULL;
+}
+
+static void audio_ping(void)
+{
+	char p[300];
+	FILE *f;
+
+	snprintf(p, sizeof(p), "%s/audio_diag", g_sysdir);
+	f = fopen(p, "r");
+	if(!f) return;
+	fclose(f);
+	logf_("ping: core=%u out=%u", g_audrate, g_outrate);
+	beep(440, 1200);
+	unlink(p);
+}
+
+static void audio_close(void)
+{
+	if(!g_pcm) return;
+	if(g_stage_n) { size_t n = g_stage_n; g_stage_n = 0; (void)audio_batch(g_stage, n); }
+	if(g_arun) {
+		pthread_mutex_lock(&g_amx);
+		g_arun = 0;
+		pthread_cond_signal(&g_acv);
+		pthread_mutex_unlock(&g_amx);
+		pthread_join(g_athr, NULL);
+		/* let the driver finish what is already queued */
+		{
+			long p;
+			int guard = 0;
+			while((p = (long)snd_pcm_avail_update(g_pcm)) > 0 && guard++ < 200) usleep(5000);
+		}
+	}
+	snd_pcm_drain(g_pcm);
+	snd_pcm_close(g_pcm);
+	g_pcm = NULL;
+	if(g_mx) { snd_mixer_close(g_mx); g_mx = NULL; }
+	logf_("audio: close writes=%lu drops=%lu fails=%lu", g_aud_write, g_aud_drop, g_aud_fail);
+}
+
+/* linear resampler: core rate -> hardware rate (state kept across blocks) */
+static size_t rs_convert(const int16_t *in, size_t n, int16_t *out, size_t cap)
+{
+	uint64_t step;
+	size_t i = 0, o = 0;
+
+	if(!g_outrate || g_audrate == g_outrate) {
+		if(n > cap) n = cap;
+		memcpy(out, in, n * 2 * sizeof(int16_t));
+		return n;
+	}
+	step = ((uint64_t)g_audrate << 32) / (uint64_t)g_outrate;
+	while(o < cap && i < n) {
+		while(rs_acc >= (1ull << 32) && i < n) {
+			rs_acc -= (1ull << 32);
+			rs_prev[0] = rs_cur[0];
+			rs_prev[1] = rs_cur[1];
+			rs_cur[0] = in[i * 2];
+			rs_cur[1] = in[i * 2 + 1];
+			i++;
+		}
+		if(rs_acc >= (1ull << 32)) break;
+		{
+			int32_t f = (int32_t)(rs_acc >> 16);
+			int32_t a = rs_prev[0], bb = rs_cur[0];
+			int32_t c = rs_prev[1], dd = rs_cur[1];
+			out[o * 2]     = (int16_t)(a + (((bb - a) * f) >> 16));
+			out[o * 2 + 1] = (int16_t)(c + (((dd - c) * f) >> 16));
+			o++;
+			rs_acc += step;
+		}
+	}
+	return o;
+}
+
+static size_t audio_batch(const int16_t *d, size_t n)
+{
+	int16_t rsbuf[1024 * 2];
+	size_t k;
+
+	if(!g_pcm || !d || !n) return n;
+	if(g_outrate && g_audrate != g_outrate) {
+		size_t off = 0;
+		while(off < n) {
+			size_t chunk = n - off > 512 ? 512 : n - off;
+			k = rs_convert(d + off * 2, chunk, rsbuf, 1024);
+			if(k) (void)audio_batch_raw(rsbuf, k);
+			off += chunk;
+		}
+		return n;
+	}
+	return audio_batch_raw(d, n);
+}
+
+static size_t audio_batch_raw(const int16_t *d, size_t n)
+{
+	unsigned i;
+
+	if(!g_pcm || !d || !n) return n;
+	pthread_mutex_lock(&g_amx);
+	for(i = 0; i < n; i++) {
+		unsigned k;
+		if(g_rw - g_rr >= RING_F) { g_aud_drop += n - i; break; }
+		k = (g_rw & RING_MASK) * 2;
+		g_ring[k] = d[i * 2];
+		g_ring[k + 1] = d[i * 2 + 1];
+		g_rw++;
+	}
+	g_aud_write++;
+	{
+		static unsigned long acc;
+		static unsigned cnt;
+		unsigned j;
+		for(j = 0; j < n; j++) {
+			int v = d[j * 2];
+			acc += (unsigned long)(v < 0 ? -v : v);
+		}
+		if(++cnt >= 400) {
+			logf_("aud: rms=%lu frames_rw=%u drops=%lu fails=%lu", acc / (cnt * (unsigned long)n),
+			      g_rw - g_rr, g_aud_drop, g_aud_fail);
+			acc = 0;
+			cnt = 0;
+		}
+	}
+	pthread_cond_signal(&g_acv);
+	pthread_mutex_unlock(&g_amx);
+	return n;
+}
+
+static void audio_sample(int16_t l, int16_t r)
+{
+	if(!g_pcm) return;
+	g_stage[g_stage_n * 2] = l;
+	g_stage[g_stage_n * 2 + 1] = r;
+	if(++g_stage_n == 256) {
+		unsigned n = g_stage_n;
+		g_stage_n = 0;
+		(void)audio_batch(g_stage, n);
+	}
+}
+
+/* ---------- input ---------- */
+static uint16_t g_joy;    /* libretro joypad bitmask handed to the core */
+static uint16_t g_pk;     /* physical buttons, as PK_* bits */
+static uint16_t g_latch;  /* presses seen since the last core frame */
+static int g_infd = -1;
+
+/* On a 1.15" handheld a quick tap can be shorter than one frame: press and
+ * release both land in evdev before the core ever samples the pad, so g_joy
+ * already reads "released" and the jump never happens. Latching every press
+ * for at least one frame is what makes short taps reliable. */
+
+/* libretro joypad ids */
+#define EV_B      0
+#define EV_Y      1
+#define EV_SELECT 2
+#define EV_START  3
+#define EV_UP     4
+#define EV_DOWN   5
+#define EV_LEFT   6
+#define EV_RIGHT  7
+#define EV_A      8
+#define EV_X      9
+#define EV_L      10
+#define EV_R      11
+
+/* physical buttons on this handheld - exactly seven keys, no SELECT */
+enum { PK_BTN1, PK_BTN2, PK_START, PK_UP, PK_DOWN, PK_LEFT, PK_RIGHT, PK_COUNT };
+
+/* Default is what the labels say: button 1 = A, button 2 = B. Every entry can
+ * be overridden in retro.cfg ("btn1=B", "btn2=A", "dpad=invert", ...), so a
+ * unit with different wiring - or a player who simply prefers the other way
+ * round - can be fixed by editing a text file instead of reflashing a core. */
+static int g_map[PK_COUNT] = { EV_A, EV_B, EV_START, EV_UP, EV_DOWN, EV_LEFT, EV_RIGHT };
+static int g_dpadmin, g_dpdlr;   /* the two d-pad axes can be flipped separately */
+static int g_selmode = 2;   /* 0 = hold 1+2, 1 = hold START, 2 = no synth SELECT */
+
+static int retro_name_to_id(const char *s)
+{
+	static const char *names[] = { "B", "Y", "SELECT", "START", "UP", "DOWN",
+	                               "LEFT", "RIGHT", "A", "X", "L", "R" };
+	int i;
+	for(i = 0; i < 12; i++)
+		if(!strcasecmp(s, names[i])) return i;
+	if(!strcasecmp(s, "NONE") || !strcasecmp(s, "OFF")) return -1;
+	return -99;      /* unknown: leave the default alone */
+}
+
+static int evcode_to_pk(int code)
+{
+	switch(code) {
+	case BTN_TL: case BTN_SOUTH: case KEY_Z: case KEY_ENTER: case KEY_SPACE:
+		return PK_BTN1;
+	case BTN_TR: case BTN_EAST: case KEY_X: case KEY_LEFTCTRL:
+		return PK_BTN2;
+	case BTN_START:
+		return PK_START;
+	case BTN_DPAD_UP: case KEY_UP:
+		return PK_UP;
+	case BTN_DPAD_DOWN: case KEY_DOWN:
+		return PK_DOWN;
+	case BTN_DPAD_LEFT: case KEY_LEFT:
+		return PK_LEFT;
+	case BTN_DPAD_RIGHT: case KEY_RIGHT:
+		return PK_RIGHT;
+	default:
+		return -1;
+	}
+}
+
+static void keymap_load(void)
+{
+	char v[32];
+	int id, tmp;
+
+	cfg_str("btn1", "A", v, sizeof(v));
+	if((id = retro_name_to_id(v)) != -99) g_map[PK_BTN1] = id;
+	cfg_str("btn2", "B", v, sizeof(v));
+	if((id = retro_name_to_id(v)) != -99) g_map[PK_BTN2] = id;
+	cfg_str("start", "START", v, sizeof(v));
+	if((id = retro_name_to_id(v)) != -99) g_map[PK_START] = id;
+	cfg_str("select", "NONE", v, sizeof(v));
+	if(!strcasecmp(v, "START")) g_selmode = 1;
+	else if(!strcasecmp(v, "NONE") || !strcasecmp(v, "OFF")) g_selmode = 2;
+	else g_selmode = 0;
+	cfg_str("dpad", "normal", v, sizeof(v));
+	g_dpadmin = !strcasecmp(v, "invert") ? 1 : cfg_get("dpadmin", 0);
+	cfg_str("dpadlr", "normal", v, sizeof(v));
+	g_dpdlr = !strcasecmp(v, "invert") ? 1 : cfg_get("dpdlr", 0);
+	if(g_dpadmin) {
+		tmp = g_map[PK_UP]; g_map[PK_UP] = g_map[PK_DOWN]; g_map[PK_DOWN] = tmp;
+	}
+	if(g_dpdlr) {
+		tmp = g_map[PK_LEFT]; g_map[PK_LEFT] = g_map[PK_RIGHT]; g_map[PK_RIGHT] = tmp;
+	}
+}
+
+static int key_to_retro(int code)
+{
+	int pk = evcode_to_pk(code);
+	if(pk < 0) return -1;
+	return g_map[pk];
+}
+
+/* Input truth on this unit is split: the EVIOCGKEY bitmap honestly tracks
+ * the d-pad and START (their bits toggle), but the two face buttons may sit
+ * dead in the bitmap while their events still arrive, and the event stream in
+ * turn sometimes loses a release. So both sources are merged:
+ *   - every key gets an idle baseline captured once at startup;
+ *   - a key whose bitmap bit has been observed to move is bitmap-driven
+ *     (press = raw ^ baseline, release debounced over 3 samples);
+ *   - a key whose bit never moves is event-driven (face value, 1 = pressed);
+ *   - a stuck "pressed" with no events for 10 s is a baseline error: heal it.
+ * This is why A/B were dead while the d-pad and START worked: the old code
+ * trusted the bitmap for every key. */
+#define KSCAN 512
+static unsigned char g_kst[KSCAN];    /* reported state, 1 = pressed */
+static unsigned char g_kcnt[KSCAN];   /* consecutive bitmap-released samples */
+static unsigned char g_kbase[KSCAN];  /* per-key idle level from startup */
+static unsigned char g_kseen0[KSCAN]; /* bitmap observed a 0 on this key */
+static unsigned char g_kseen1[KSCAN]; /* bitmap observed a 1 on this key */
+static double g_tev[KSCAN];           /* last time an event spoke for a key */
+static double g_tstuck[KSCAN];        /* since when a never-moving bit says down */
+static int g_evpoll;                  /* 1 bitmap works, 0 event-only */
+static int g_fkn;                     /* poll tick, drives the FAKEKEYS script */
+static int g_fidx = -1;               /* current scripted frame, -1 = not scripting */
+
+static int known7(int c)
+{
+	return c == BTN_TL || c == BTN_TR || c == BTN_START ||
+	       c == KEY_UP || c == KEY_DOWN || c == KEY_LEFT || c == KEY_RIGHT;
+}
+
+static int fakekeys_active(void)
+{
+	static int f = -1;
+	if(f < 0) f = (getenv("FAKEKEYS") != NULL);
+	return f;
+}
+
+/* FAKEKEYS scripted bitmap: emulates the device failure shape - d-pad and
+ * START bits toggle normally, the two face-button bits are frozen at their
+ * idle level and never move (so their presses can only arrive as events,
+ * which input_poll_cb also scripts under FAKEKEYS, keyed by g_fidx). */
+static int fakekeys_snapshot(unsigned char *raw)
+{
+	int up = (g_fidx >= 5 && g_fidx <= 15), st = (g_fidx >= 60 && g_fidx <= 70);
+	memset(raw, 0, KSCAN);
+	raw[BTN_TL] = 1; raw[BTN_TR] = 1;      /* frozen at idle-high: dead */
+	raw[BTN_START] = st ? 0 : 1;
+	raw[KEY_UP] = up ? 0 : 1;
+	raw[KEY_DOWN] = 1; raw[KEY_LEFT] = 1; raw[KEY_RIGHT] = 1;
+	return 0;
+}
+
+static int keys_snapshot(unsigned char *raw)
+{
+	unsigned long bits[0x300 / (8 * sizeof(unsigned long)) + 2];
+	int i, w = (int)(8 * sizeof(unsigned long));
+
+	if(g_infd == -2) return fakekeys_snapshot(raw);   /* FAKEKEYS self-test */
+	if(g_infd < 0) return -1;
+	memset(bits, 0, sizeof(bits));
+	if(ioctl(g_infd, EVIOCGKEY(sizeof(bits)), bits) < 0) return -1;
+	{
+		/* sanity: a real idle bitmap has a handful of bits, never a sea of
+		 * ones. If the ioctl "succeeds" but hands back junk, fall back to the
+		 * event stream instead of trusting it. */
+		int n = 0, k;
+		for(k = 0; k < (int)(sizeof(bits) / sizeof(bits[0])); k++)
+			n += __builtin_popcountl(bits[k]);
+		if(n > 32) return -1;
+	}
+	for(i = 0; i < KSCAN; i++)
+		raw[i] = (unsigned char)((bits[i / w] >> (i % w)) & 1UL);
+	return 0;
+}
+
+/* Capture the per-key idle baseline once, after the ROM is loaded: by then
+ * the finger that launched the game is long off the buttons. Waits for the
+ * bitmap to sit still over three samples before trusting it. */
+static void keys_baseline(void)
+{
+	unsigned char raw[KSCAN], prev[KSCAN];
+	int i, same = 0;
+	double t0 = now_ms();
+
+	memset(prev, 0xA5, sizeof(prev));
+	usleep(120000);                      /* let the launch finger leave */
+	for(;;) {
+		if(now_ms() - t0 > 800.0) break;  /* keep whatever we last saw */
+		if(keys_snapshot(raw) == 0) {
+			if(memcmp(raw, prev, sizeof(raw)) == 0) {
+				if(++same >= 3) break;
+			} else {
+				same = 0;
+				memcpy(prev, raw, sizeof(raw));
+			}
+		}
+		usleep(40000);
+	}
+	memcpy(g_kbase, prev, sizeof(g_kbase));
+	memset(g_kseen0, 0, sizeof(g_kseen0));
+	memset(g_kseen1, 0, sizeof(g_kseen1));
+	for(i = 0; i < KSCAN; i++) { if(prev[i]) g_kseen1[i] = 1; else g_kseen0[i] = 1; }
+	memset(g_kst, 0, sizeof(g_kst));
+	memset(g_kcnt, 0, sizeof(g_kcnt));
+	logf_("keys: baseline bits=%d tl=%d tr=%d st=%d up=%d dn=%d lf=%d rt=%d",
+	      prev[BTN_TL] + prev[BTN_TR] + prev[BTN_START] + prev[KEY_UP] +
+	      prev[KEY_DOWN] + prev[KEY_LEFT] + prev[KEY_RIGHT],
+	      prev[BTN_TL], prev[BTN_TR], prev[BTN_START], prev[KEY_UP],
+	      prev[KEY_DOWN], prev[KEY_LEFT], prev[KEY_RIGHT]);
+}
+
+/* A bitmap-driven key is only trusted once its bit has actually moved at
+ * least once; a bit that never moves carries no information (face buttons on
+ * this unit report a frozen 1) and that key falls back to the event stream. */
+static int bitmap_driven(int i)
+{
+	if(fakekeys_active()) {
+		/* in the scripted self-test only the moving keys are bitmap-driven,
+		 * the frozen face-button bits must stay event-driven */
+		if(i == BTN_TL || i == BTN_TR) return 0;
+		return known7(i);
+	}
+	return g_kseen0[i] && g_kseen1[i];
+}
+
+static void input_poll_cb(void)
+{
+	static unsigned char raw[KSCAN];
+	struct input_event ev;
+	int i, bit, pk;
+	double now = now_ms();
+
+	if(g_infd < 0 && !fakekeys_active()) return;
+
+	if(keys_snapshot(raw) == 0) {
+		if(!g_evpoll) { g_evpoll = 1; logf_("keys: bitmap poll ok"); }
+		for(i = 0; i < KSCAN; i++) {
+			if(!known7(i)) continue;
+			if(raw[i] != g_kbase[i]) {
+				/* the bit moved away from its idle level: that IS a press.
+				 * remember the movement so this key becomes bitmap-driven */
+				if(raw[i]) g_kseen1[i] = 1; else g_kseen0[i] = 1;
+				g_kst[i] = 1;
+				g_kcnt[i] = 0;
+				g_tstuck[i] = 0;
+			} else if(bitmap_driven(i)) {
+				if(g_kst[i] && ++g_kcnt[i] >= 3) { g_kst[i] = 0; g_kcnt[i] = 0; }
+			} else {
+				/* never moved: no information from the bitmap for this key */
+			}
+		}
+		/* keep the event queue from growing without bound */
+		while(read(g_infd, &ev, sizeof(ev)) == (ssize_t)sizeof(ev)) { }
+	}
+
+	if(1) {
+		/* events always speak, even when the bitmap works: they carry the
+		 * face buttons on this unit and they arrive instantly */
+		if(fakekeys_active()) {
+			/* scripted events for the host self-test, keyed by frame index:
+			 * BTN_TL (button 1) held frames 20-25, BTN_TR (button 2) held
+			 * frames 30-40 - presses the frozen bitmap cannot report */
+			if(g_fidx == 20) { g_kst[BTN_TL] = 1; }
+			if(g_fidx == 26) { g_kst[BTN_TL] = 0; }
+			if(g_fidx == 30) { g_kst[BTN_TR] = 1; }
+			if(g_fidx == 41) { g_kst[BTN_TR] = 0; }
+			g_fkn++;
+		}
+		while(read(g_infd, &ev, sizeof(ev)) == (ssize_t)sizeof(ev)) {
+			if(ev.type != EV_KEY || ev.code < 0 || ev.code >= KSCAN) continue;
+			if(!known7(ev.code)) continue;
+			g_tev[ev.code] = now;
+			if(bitmap_driven(ev.code)) continue;   /* bitmap owns this key */
+			if(ev.value == 0) { g_kst[ev.code] = 0; g_kcnt[ev.code] = 0; }
+			else g_kst[ev.code] = 1;
+		}
+	}
+
+	/* heal a bitmap-driven key stuck "down" with no activity for 10 s: the
+	 * baseline was wrong for it (captured mid-press), so give up on it */
+	for(i = 0; i < KSCAN; i++) {
+		if(!known7(i) || !g_kst[i]) continue;
+		if(g_tstuck[i] == 0) g_tstuck[i] = now;
+		else if(now - g_tstuck[i] > 10000.0) {
+			g_kst[i] = 0;
+			logf_("keys: heal stuck %d", i);
+			g_tstuck[i] = 0;
+		}
+	}
+
+	/* rebuild from the snapshot - never accumulate, so nothing can stick */
+	g_pk = 0; g_joy = 0;
+	for(i = 0; i < KSCAN; i++) {
+		if(!g_kst[i]) continue;
+		pk = evcode_to_pk(i);
+		if(pk < 0) continue;
+		g_pk |= (uint16_t)(1u << pk);
+		bit = g_map[pk];
+		if(bit >= 0) g_joy |= (uint16_t)(1u << bit);
+	}
+	/* There is no SELECT key on this handheld, so synthesize one. A *hold* is
+	 * required (30 frames ~ 0.5 s): a quick tap of both face buttons must stay
+	 * a plain A+B, or every game that presses them together sees a phantom
+	 * SELECT. select=BOTH (default) / START / NONE in retro.cfg. */
+	{
+		static int sel_hold;
+		int want = 0;
+		if(g_selmode == 1)
+			want = (g_pk & (1u << PK_START)) ? 1 : 0;
+		else if(g_selmode == 0)
+			want = ((g_pk & (1u << PK_BTN1)) && (g_pk & (1u << PK_BTN2))) ? 1 : 0;
+		if(want) {
+			if(sel_hold < 1000) sel_hold++;
+			if(sel_hold >= 30) g_joy |= (uint16_t)(1u << EV_SELECT);
+		} else sel_hold = 0;
+	}
+	g_latch |= g_joy;    /* keep a tap shorter than one frame visible */
+}
+
+static int16_t input_state_cb(unsigned port, unsigned device, unsigned index, unsigned id)
+{
+	(void)port; (void)device; (void)index;
+	return ((g_joy | g_latch) & (1u << id)) ? 1 : 0;
+}
+
+/* ---------- environment ---------- */
+static char g_savedir[256] = "/mnt/UDISK/system/retro/save";
+
+static bool env_cb(unsigned cmd, void *data)
+{
+	switch(cmd) {
+	case RETRO_ENVIRONMENT_SET_PIXEL_FORMAT:
+		if(data) g_pixfmt = *(const enum retro_pixel_format *)data;
+		return true;
+	case RETRO_ENVIRONMENT_GET_SYSTEM_DIRECTORY:
+		*(const char **)data = g_sysdir;
+		return true;
+	case RETRO_ENVIRONMENT_GET_SAVE_DIRECTORY:
+		*(const char **)data = g_savedir;
+		return true;
+	case RETRO_ENVIRONMENT_GET_CAN_DUPE:
+		*(bool *)data = true;
+		return true;
+	case RETRO_ENVIRONMENT_GET_VARIABLE:
+		if(data) ((struct retro_variable *)data)->value = NULL;
+		return false;
+	case RETRO_ENVIRONMENT_GET_VARIABLE_UPDATE:
+		*(bool *)data = false;
+		return true;
+	case RETRO_ENVIRONMENT_GET_LANGUAGE:
+		if(data) *(unsigned *)data = RETRO_LANGUAGE_ENGLISH;
+		return true;
+	case RETRO_ENVIRONMENT_GET_LOG_INTERFACE:
+		return false;
+	case RETRO_ENVIRONMENT_GET_INPUT_BITMASKS:
+		return false;
+	case RETRO_ENVIRONMENT_GET_AUDIO_VIDEO_ENABLE:
+		/* bit0 = video, bit1 = audio: cores that get no answer assume "all off" */
+		if(data) *(int *)data = 3;
+		return true;
+	case RETRO_ENVIRONMENT_GET_GAME_INFO_EXT:
+		/* honest answer: we only hand the core a plain buffer */
+		return false;
+	default:
+		/* libretro convention: unhandled = false, so cores fall back to
+		   the plain retro_game_info path instead of trusting garbage */
+		return false;
+	}
+}
+
+/* ---------- helpers ---------- */
+static double now_ms(void)
+{
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1000000.0;
+}
+
+static int dump_ppm(const char *rom, unsigned w, unsigned h)
+{
+	char path[600];
+	FILE *o;
+	unsigned x, y;
+	snprintf(path, sizeof(path), "%s.ppm", rom);
+	o = fopen(path, "wb");
+	if(!o) return -1;
+	fprintf(o, "P6\n%u %u\n255\n", w, h);
+	for(y = 0; y < h; y++)
+		for(x = 0; x < w; x++) {
+			uint32_t c = g_frame[(size_t)y * CORE_MAX_W + x];
+			fputc((c >> 16) & 0xff, o);
+			fputc((c >> 8) & 0xff, o);
+			fputc(c & 0xff, o);
+		}
+	fclose(o);
+	return 0;
+}
+
+/* ---------- interactive framebuffer ---------- */
+static unsigned char *g_fb;
+static int g_fbw, g_fbh, g_fbstride, g_fbbpp, g_fbfd = -1;
+/* the part of the framebuffer that is actually on the glass */
+#define VIS_W 240
+#define VIS_H 180
+static int g_dw, g_dh, g_dx, g_dy;
+/* mapping tables are indexed by PANEL pixels, not by core pixels */
+static int g_sx0[FB_W], g_sx1[FB_W];
+static int g_sy0[FB_H], g_sy1[FB_H];
+static int g_cy;         /* first source row actually shown (overscan trim) */
+static int g_shown_h;    /* number of source rows mapped onto the panel */
+static int g_lay_w = -1, g_lay_h = -1;   /* geometry the tables were built for */
+static int g_fake;       /* 1 = render into a panel-sized RAM buffer (desktop test) */
+static uint32_t *g_fakebuf;
+
+static void sysfs_wr(const char *path, const char *val)
+{
+	int fd = open(path, O_WRONLY);
+	if(fd < 0) return;
+	if(write(fd, val, strlen(val)) < 0) { /* ignore */ }
+	close(fd);
+}
+
+/* Bring the panel up exactly like the stock SEGA app: 12.5kHz backlight PWM
+ * and lcdporch=24. Without these the LCD only shows a faint glow. */
+static void panel_init(void)
+{
+	if(access("/sys/class/pwm/pwmchip0/pwm0", F_OK) != 0) {
+		sysfs_wr("/sys/class/pwm/pwmchip0/export", "0");
+		usleep(120000);
+	}
+	sysfs_wr("/sys/class/pwm/pwmchip0/pwm0/period", "80000");
+	sysfs_wr("/sys/class/pwm/pwmchip0/pwm0/duty_cycle", "80000");
+	sysfs_wr("/sys/class/pwm/pwmchip0/pwm0/enable", "1");
+	sysfs_wr("/sys/kernel/screen_update/lcdporch", "24");
+}
+
+static int fb_open(void)
+{
+	struct fb_var_screeninfo vi;
+	if(getenv("NOFB")) { logline("fb: skipped (NOFB)"); return 0; }
+	struct fb_fix_screeninfo fi;
+	void *m;
+	size_t maplen;
+
+	if(g_fake) {
+		g_fakebuf = (uint32_t *)calloc((size_t)FB_W * FB_H, 4);
+		if(!g_fakebuf) return -5;
+		g_fb = (unsigned char *)g_fakebuf;
+		g_fbw = FB_W; g_fbh = FB_H;
+		g_fbbpp = 32; g_fbstride = FB_W * 4;
+		return 0;
+	}
+
+	panel_init();
+	g_fbfd = open("/dev/fb0", O_RDWR);
+	if(g_fbfd < 0) return -1;
+	memset(&vi, 0, sizeof(vi));
+	if(ioctl(g_fbfd, FBIOGET_VSCREENINFO, &vi) < 0) return -2;
+	/* never call FBIOPUT_VSCREENINFO here: the panel owns its mode */
+	if(ioctl(g_fbfd, FBIOGET_FSCREENINFO, &fi) < 0) return -3;
+	g_fbw = (int)vi.xres;
+	g_fbh = (int)vi.yres;
+	g_fbbpp = (int)vi.bits_per_pixel;
+	g_fbstride = (int)(fi.line_length ? fi.line_length : (unsigned)(g_fbw * (g_fbbpp / 8)));
+	maplen = (size_t)g_fbstride * (vi.yres_virtual ? vi.yres_virtual : (unsigned)g_fbh);
+	m = mmap(NULL, maplen, PROT_READ | PROT_WRITE, MAP_SHARED, g_fbfd, 0);
+	if(m == MAP_FAILED) return -4;
+	g_fb = (unsigned char *)m;
+	return 0;
+}
+
+/*
+ * Pick how the core's picture is placed on the 256x238 panel.
+ *   - fits exactly 2x               -> pixel-perfect 2x
+ *   - narrower than the panel       -> fill the width (non-integer upscale, like GB 150%)
+ *   - fits 1:1                      -> pixel-perfect 1:1, letterboxed
+ *   - a few lines too tall (<= +16) -> trim overscan instead of squeezing
+ *   - wider than the panel (MD 320) -> downscale, averaged in blit()
+ */
+static void layout(void)
+{
+	int sw = (int)g_fw, sh = (int)g_fh, i;
+	/* Only 240x180 of the 256x238 framebuffer is actually on the glass: the
+	 * stock app settles on the same numbers (0xf0 x 0xb4). Anything below row
+	 * 180 is never scanned out, so lay games out inside that window only. */
+	const int vw = VIS_W, vh = VIS_H;
+	if(!sw || !sh) { sw = CORE_MAX_W; sh = CORE_MAX_H; }
+	g_cy = 0;
+	g_shown_h = sh;
+	if(g_scale > 0) {
+		g_dw = sw * g_scale / 100;
+		g_dh = sh * g_scale / 100;
+	} else if(cfg_stretch) {
+		/* stretch=1 in retro.cfg: fill the glass and accept the distortion */
+		g_dw = vw; g_dh = vh;
+	} else {
+		/* Keep the core's own aspect ratio. The glass is 240x180 (4:3) but GB
+		 * is 160x144 (10:9): stretching it edge to edge made every sprite 20%
+		 * too wide. Fit inside the glass and letterbox the leftover instead -
+		 * GB lands on 200x180, FC on 192x180, SMS on exactly 240x180. */
+		g_dw = vw;
+		g_dh = (int)((long)sh * (long)vw / sw);
+		if(g_dh > vh) {
+			g_dh = vh;
+			g_dw = (int)((long)sw * (long)vh / sh);
+		}
+	}
+	if(g_dw > vw) g_dw = vw;
+	if(g_dh > vh) g_dh = vh;
+	if(g_dw < 1) g_dw = 1;
+	if(g_dh < 1) g_dh = 1;
+
+	/* sample ranges: one source pixel when 1:1/upscaling, a box when downscaling */
+	for(i = 0; i < g_dw; i++) {
+		int a = i * sw / g_dw, b = (i + 1) * sw / g_dw;
+		if(b <= a) b = a + 1;
+		if(b > sw) b = sw;
+		if(a >= sw) a = sw - 1;
+		g_sx0[i] = a; g_sx1[i] = b;
+	}
+	for(i = 0; i < g_dh; i++) {
+		int a = g_cy + i * g_shown_h / g_dh;
+		int b = g_cy + (i + 1) * g_shown_h / g_dh;
+		if(b <= a) b = a + 1;
+		if(b > g_cy + g_shown_h) b = g_cy + g_shown_h;
+		g_sy0[i] = a; g_sy1[i] = b;
+	}
+	g_dx = (g_xoff >= 0) ? g_xoff : (vw - g_dw) / 2;
+	g_dy = (g_yoff >= 0) ? g_yoff : (vh - g_dh) / 2;
+	g_lay_w = (int)g_fw;
+	g_lay_h = (int)g_fh;
+}
+
+/* Rebuilding the sample tables costs ~400 integer divisions, and ARMv5 has no
+ * divide instruction at all: only redo it when the core's picture size really
+ * changes, not on every single frame. */
+static void layout_if_needed(void)
+{
+	if((int)g_fw != g_lay_w || (int)g_fh != g_lay_h) layout();
+}
+
+static void blit(void)
+{
+	int y, x, xx, yy;
+	uint32_t *row;
+	if(!g_fb || !g_have_frame) return;
+	for(y = 0; y < g_dh; y++) {
+		int dy = g_dy + y;
+		int y0 = g_sy0[y], y1 = g_sy1[y];
+		if(dy < 0 || dy >= g_fbh) continue;
+		row = (uint32_t *)(g_fb + (size_t)dy * g_fbstride);
+		const uint32_t *s0 = g_frame + (size_t)y0 * CORE_MAX_W;
+		for(x = 0; x < g_dw; x++) {
+			int x0 = g_sx0[x], x1 = g_sx1[x];
+			uint32_t c;
+			/* ARMv5 has no divide instruction, and the usual case here is a
+			 * 1x2 or 2x2 box, so average packed pixels with the carry-free
+			 * (a&b)+(((a^b)&0xfefefefe)>>1) trick instead of three divides. */
+			if(x1 - x0 == 1 && y1 - y0 == 1) {
+				c = s0[x0];
+			} else if(x1 - x0 == 1 && y1 - y0 == 2) {
+				const uint32_t *s1 = s0 + CORE_MAX_W;
+				uint32_t a = s0[x0], b = s1[x0];
+				c = (a & b) + (((a ^ b) & 0xfefefefe) >> 1);
+			} else if(x1 - x0 == 2 && y1 - y0 == 1) {
+				uint32_t a = s0[x0], b = s0[x0 + 1];
+				c = (a & b) + (((a ^ b) & 0xfefefefe) >> 1);
+			} else if(x1 - x0 == 2 && y1 - y0 == 2) {
+				const uint32_t *s1 = s0 + CORE_MAX_W;
+				uint32_t a = s0[x0], b = s0[x0 + 1], d = s1[x0], e = s1[x0 + 1];
+				uint32_t t0 = (a & b) + (((a ^ b) & 0xfefefefe) >> 1);
+				uint32_t t1 = (d & e) + (((d ^ e) & 0xfefefefe) >> 1);
+				c = (t0 & t1) + (((t0 ^ t1) & 0xfefefefe) >> 1);
+			} else {
+				uint32_t r = 0, g = 0, b = 0, n = 0;
+				for(yy = y0; yy < y1; yy++) {
+					const uint32_t *sr = g_frame + (size_t)yy * CORE_MAX_W;
+					for(xx = x0; xx < x1; xx++) {
+						uint32_t p = sr[xx];
+						r += (p >> 16) & 0xff;
+						g += (p >> 8) & 0xff;
+						b += p & 0xff;
+						n++;
+					}
+				}
+				c = ((r / n) << 16) | ((g / n) << 8) | (b / n);
+			}
+			if(g_fbbpp != 32) {
+				uint16_t *r16 = (uint16_t *)row;
+				r16[g_dx + x] = (uint16_t)((((c >> 19) & 0x1f) << 11) | (((c >> 10) & 0x3f) << 5) | ((c >> 3) & 0x1f));
+			} else {
+				row[g_dx + x] = c;
+			}
+		}
+	}
+	if(g_fake) return;
+	/* NO fsync here: on this board fsync(fb) costs hundreds of milliseconds
+	 * per frame (it showed up as worst=1200ms and ~25fps on QuickNES). The
+	 * framebuffer is ordinary cached memory, so plain stores reach the panel. */
+	{
+		static int upd = -1;
+		if(upd < 0) upd = open("/sys/kernel/screen_update/update", O_WRONLY);
+		if(upd >= 0) { if(write(upd, "1\n", 2) < 0) { /* ignore */ } }
+	}
+}
+
+/* dump the whole panel (256x238) exactly as the handheld would show it */
+static int dump_panel(const char *path)
+{
+	FILE *o = fopen(path, "wb");
+	int x, y;
+	if(!o) return -1;
+	fprintf(o, "P6\n%d %d\n255\n", g_fbw, g_fbh);
+	for(y = 0; y < g_fbh; y++) {
+		const uint32_t *r = (const uint32_t *)(g_fb + (size_t)y * g_fbstride);
+		for(x = 0; x < g_fbw; x++) {
+			uint32_t c = r[x];
+			fputc((c >> 16) & 0xff, o);
+			fputc((c >> 8) & 0xff, o);
+			fputc(c & 0xff, o);
+		}
+	}
+	fclose(o);
+	return 0;
+}
+
+/* synthetic geometry test card: 1px border + 8px frame + 16px grid + corner blocks */
+static void pattern_fill(unsigned w, unsigned h)
+{
+	unsigned x, y;
+	for(y = 0; y < h; y++) {
+		for(x = 0; x < w; x++) {
+			uint32_t c = 0x101010;
+			if(x < 8 || y < 8 || x + 8 > w || y + 8 > h) c = 0x0000ff;      /* blue frame */
+			if(((x / 16) + (y / 16)) & 1) c = 0x2a2a2a;                     /* grid */
+			if(x % 16 == 0 || y % 16 == 0) c = 0x00ff00;                    /* grid lines */
+			if(x == 0 || y == 0 || x + 1 == w || y + 1 == h) c = 0xffffff;   /* 1px white border */
+			g_frame[(size_t)y * CORE_MAX_W + x] = c;
+		}
+	}
+	/* corner blocks + center cross prove nothing is cropped */
+	for(y = 10; y < 22; y++)
+		for(x = 10; x < 22; x++) g_frame[(size_t)y * CORE_MAX_W + x] = 0x00ffff;
+	for(y = h - 22; y < h - 10; y++)
+		for(x = w - 22; x < w - 10; x++) g_frame[(size_t)y * CORE_MAX_W + x] = 0xff00ff;
+	for(y = h / 2 - 1; y <= h / 2 + 1; y++)
+		for(x = w / 4; x < w * 3 / 4; x++) g_frame[(size_t)y * CORE_MAX_W + x] = 0xffff00;
+	g_fw = w; g_fh = h; g_have_frame = 1;
+}
+
+/* ---------- save ram ---------- */
+static char g_srmpath[512];
+static char g_rompath[512];
+
+static void sram_load(void)
+{
+	FILE *f;
+	void *mem = retro_get_memory_data(RETRO_MEMORY_SAVE_RAM);
+	size_t sz = retro_get_memory_size(RETRO_MEMORY_SAVE_RAM);
+	if(!mem || !sz || !g_srmpath[0]) return;
+	f = fopen(g_srmpath, "rb");
+	if(!f) return;
+	if(fread(mem, 1, sz, f) != sz) { /* short file is fine */ }
+	fclose(f);
+}
+
+static void sram_save(void)
+{
+	FILE *f;
+	void *mem = retro_get_memory_data(RETRO_MEMORY_SAVE_RAM);
+	size_t sz = retro_get_memory_size(RETRO_MEMORY_SAVE_RAM);
+	if(!mem || !sz || !g_srmpath[0]) return;
+	f = fopen(g_srmpath, "wb");
+	if(!f) return;
+	fwrite(mem, 1, sz, f);
+	fclose(f);
+}
+
+static void set_paths(const char *rom)
+{
+	const char *base = strrchr(rom, '/');
+	size_t n;
+	base = base ? base + 1 : rom;
+	n = strcspn(base, ".");
+	mkdir(g_sysdir, 0755);
+	mkdir(g_savedir, 0755);
+	snprintf(g_srmpath, sizeof(g_srmpath), "%s/%.*s.srm", g_savedir, (int)n, base);
+}
+
+/* ---------- rom loading (plain or gzip) ----------
+ * We link a trimmed zlib (inflate only), so the gz* helpers are not part of
+ * libz here; this reader drives inflate() directly. */
+typedef struct {
+	FILE *f;
+	z_stream zs;
+	int started, eof, err;
+	unsigned char ib[16384];
+} GzRd;
+
+static GzRd *gz_open(const char *path)
+{
+	GzRd *g = (GzRd *)calloc(1, sizeof(*g));
+	if(!g) return NULL;
+	g->f = fopen(path, "rb");
+	if(!g->f) { free(g); return NULL; }
+	if(inflateInit2(&g->zs, 15 + 32) != Z_OK) { fclose(g->f); free(g); return NULL; }
+	g->started = 1;
+	return g;
+}
+
+static int gz_avail(GzRd *g)
+{
+	int n;
+	if(g->eof || g->err) return 0;
+	n = (int)fread(g->ib, 1, sizeof(g->ib), g->f);
+	if(n <= 0) { g->eof = 1; return 0; }
+	g->zs.next_in = g->ib;
+	g->zs.avail_in = (unsigned)n;
+	return n;
+}
+
+static int gz_read(GzRd *g, void *out, unsigned n)
+{
+	unsigned total = 0;
+	if(!g || g->err) return -1;
+	g->zs.next_out = (unsigned char *)out;
+	g->zs.avail_out = n;
+	while(total < n) {
+		int rc;
+		if(g->zs.avail_in == 0 && !gz_avail(g)) {
+			if(g->err) return -1;
+			break;
+		}
+		rc = inflate(&g->zs, Z_NO_FLUSH);
+		if(rc == Z_STREAM_END) { g->eof = 1; break; }
+		if(rc != Z_OK && rc != Z_BUF_ERROR) { g->err = rc; return -1; }
+		if(g->zs.avail_out == 0) break;
+		if(rc == Z_BUF_ERROR && g->zs.avail_in == 0) continue;
+	}
+	total = n - g->zs.avail_out;
+	return (int)total;
+}
+
+static void gz_close(GzRd *g)
+{
+	if(!g) return;
+	if(g->started) inflateEnd(&g->zs);
+	if(g->f) fclose(g->f);
+	free(g);
+}
+
+static int load_rom_file(const char *path, void **out, size_t *outsz)
+{
+	size_t len = strlen(path);
+	if(len > 3 && !strcasecmp(path + len - 3, ".gz")) {
+		GzRd *g = gz_open(path);
+		size_t cap = 1u << 20, got = 0;
+		unsigned char *buf;
+		if(!g) return -1;
+		buf = (unsigned char *)malloc(cap);
+		if(!buf) { gz_close(g); return -1; }
+		for(;;) {
+			int n;
+			if(got == cap) {
+				unsigned char *nb;
+				cap <<= 1;
+				nb = (unsigned char *)realloc(buf, cap);
+				if(!nb) { free(buf); gz_close(g); return -1; }
+				buf = nb;
+			}
+			n = gz_read(g, buf + got, (unsigned)(cap - got));
+			if(n < 0) { free(buf); gz_close(g); return -1; }
+			if(n == 0) break;
+			got += (size_t)n;
+		}
+		gz_close(g);
+		*out = buf;
+		*outsz = got;
+		return 0;
+	}
+	{
+		FILE *f = fopen(path, "rb");
+		long sz;
+		if(!f) return -1;
+		fseek(f, 0, SEEK_END);
+		sz = ftell(f);
+		fseek(f, 0, SEEK_SET);
+		if(sz <= 0) { fclose(f); return -1; }
+		*out = malloc((size_t)sz);
+		if(!*out) { fclose(f); return -1; }
+		if(fread(*out, 1, (size_t)sz, f) != (size_t)sz) { fclose(f); return -1; }
+		fclose(f);
+		*outsz = (size_t)sz;
+		return 0;
+	}
+}
+
+static void logline(const char *s)
+{
+	char p[300];
+	FILE *f;
+	snprintf(p, sizeof(p), "%s/log.txt", g_sysdir);
+	f = fopen(p, "a");
+	if(!f) return;
+	fprintf(f, "%s\n", s);
+	fclose(f);
+}
+
+static void logf_(const char *fmt, ...)
+{
+	char b[300];
+	va_list ap;
+	va_start(ap, fmt);
+	vsnprintf(b, sizeof(b), fmt, ap);
+	va_end(ap);
+	logline(b);
+}
+
+int main(int argc, char **argv)
+{
+	static struct retro_system_av_info av;
+	struct retro_game_info info;
+	const char *rom;
+	const char *shot = NULL, *pat = NULL;
+	const char *cli_mode = NULL;
+	long frames = 0, i;
+	int rc;
+
+	if(argc < 2) {
+		fprintf(stderr, "usage: %s <rom|pattern> [--frames N] [--scale P] [--sysdir DIR]\n"
+		        "       [--fakefb] [--shot FILE] [--pattern WxH]\n", argv[0]);
+		return 2;
+	}
+	setvbuf(stdout, NULL, _IONBF, 0);
+	setvbuf(stderr, NULL, _IONBF, 0);
+	rom = argv[1];
+	{
+		int ai;
+		fprintf(stderr, "retroapp start pid=%d argc=%d", (int)getpid(), argc);
+		for(ai = 0; ai < argc; ai++) fprintf(stderr, " [%s]", argv[ai]);
+		fprintf(stderr, "\n");
+		fflush(stderr);
+	}
+	install_fatal_handlers();
+	for(i = 2; i < argc; i++) {
+		if(!strcmp(argv[i], "--frames") && i + 1 < argc) frames = atol(argv[++i]);
+		else if(!strcmp(argv[i], "--scale") && i + 1 < argc) g_scale = atoi(argv[++i]);
+		else if(!strcmp(argv[i], "--fakefb")) g_fake = 1;
+		else if(!strcmp(argv[i], "--shot") && i + 1 < argc) shot = argv[++i];
+		else if(!strcmp(argv[i], "--pattern") && i + 1 < argc) pat = argv[++i];
+		else if(!strcmp(argv[i], "--mixdump") || !strcmp(argv[i], "--mixroute") || !strcmp(argv[i], "--mixroute-tone") || !strcmp(argv[i], "--regdump")) { cli_mode = argv[i]; }
+		else if(!strcmp(argv[i], "--sysdir") && i + 1 < argc) {
+			snprintf(g_sysdir, sizeof(g_sysdir), "%s", argv[++i]);
+			snprintf(g_savedir, sizeof(g_savedir), "%s/save", g_sysdir);
+		}
+	}
+
+	g_frame = calloc((size_t)CORE_MAX_W * CORE_MAX_H, 4);
+	if(!g_frame) return 3;
+
+	if(cli_mode) {
+		char p[300];
+		snprintf(p, sizeof(p), "%s/audio_diag.txt", g_sysdir);
+		g_dg = fopen(p, "w");
+		if(!g_dg) g_dg = stderr;
+		if(!strcmp(cli_mode, "--mixdump")) mix_dump("initial");
+		else if(!strcmp(cli_mode, "--regdump")) {
+			dump_file2("/sys/kernel/debug/asoc/audiocodec/1c23c00.codec/dapm/Playback");
+			dump_codec_regs("stock-live");
+		}
+		else if(!strcmp(cli_mode, "--mixroute") || !strcmp(cli_mode, "--mixroute-tone")) {
+			if(mix_open() == 0) { mix_route_good(); snd_mixer_handle_events(g_mx); mix_dump("after-route"); }
+			if(!strcmp(cli_mode, "--mixroute-tone")) {
+				cli_rate_session(48000, "live-48k");
+				cli_rate_session(44100, "live-44k");
+				if(g_mx) mix_dump("after-tone");
+			}
+			if(g_mx) { snd_mixer_close(g_mx); g_mx = NULL; }
+		}
+		if(g_dg && g_dg != stderr) fclose(g_dg);
+		g_dg = NULL;
+		return 0;
+	}
+
+	if(pat) {
+		/* geometry self-test: no core involved, only the panel mapping */
+		unsigned pw = 256, ph = 224;
+		sscanf(pat, "%ux%u", &pw, &ph);
+		if(!pw || !ph || pw > CORE_MAX_W || ph > CORE_MAX_H) {
+			fprintf(stderr, "pattern %ux%u does not fit core canvas %dx%d\n", pw, ph, CORE_MAX_W, CORE_MAX_H);
+			return 2;
+		}
+		g_fake = 1;
+		if(fb_open() != 0) { fprintf(stderr, "panel buffer failed\n"); return 8; }
+		pattern_fill(pw, ph);
+		layout();
+		blit();
+		printf("pattern %ux%u -> %dx%d at %d,%d (panel %dx%d%s)\n",
+		       pw, ph, g_dw, g_dh, g_dx, g_dy, g_fbw, g_fbh,
+		       g_cy ? ", overscan trimmed" : "");
+		rc = dump_panel(shot ? shot : "panel.ppm");
+		return rc == 0 ? 0 : 7;
+	}
+
+	retro_set_environment(env_cb);
+	retro_set_video_refresh(video_refresh);
+	retro_set_audio_sample(audio_sample);
+	retro_set_audio_sample_batch(audio_batch);
+	retro_set_input_poll(input_poll_cb);
+	retro_set_input_state(input_state_cb);
+	retro_init();
+
+	{
+		void *buf = NULL;
+		size_t sz = 0;
+		size_t len = strlen(rom);
+		if(load_rom_file(rom, &buf, &sz) != 0) {
+			fprintf(stderr, "cannot open %s\n", rom);
+			logline("rom open failed");
+			return 4;
+		}
+		memset(&info, 0, sizeof(info));
+		/* cores such as GPGX pick the system from the file extension, so a
+		 * ".gz" tail must not reach them: present the inner name instead. */
+		snprintf(g_rompath, sizeof(g_rompath), "%s", rom);
+		if(len > 3 && !strcasecmp(g_rompath + len - 3, ".gz")) g_rompath[len - 3] = 0;
+		info.path = g_rompath;
+		info.data = buf;
+		info.size = sz;
+	}
+	g_pstage = "load";
+	if(!retro_load_game(&info)) {
+		fprintf(stderr, "core refused %s\n", rom);
+		logline("core refused rom");
+		return 6;
+	}
+	retro_get_system_av_info(&av);
+	set_paths(g_rompath);
+	g_pstage = "loaded";
+	printf("core=%s rom=%s %ux%u fps=%.3f\n", CORE_NAME, g_rompath,
+	       av.geometry.base_width, av.geometry.base_height, av.timing.fps);
+	cfg_audio = cfg_get("audio", 1);
+	cfg_vol = cfg_get("vol", 50);
+	cfg_skip = cfg_get("frameskip", 0);
+	cfg_rate = cfg_get("rate", 0);
+	cfg_fps = cfg_get("fps", 0);
+	cfg_stretch = cfg_get("stretch", 0);
+	keymap_load();
+	logf_("cfg: audio=%d vol=%d rate=%d frameskip=%d fps=%d stretch=%d", cfg_audio, cfg_vol, cfg_rate, cfg_skip, cfg_fps, cfg_stretch);
+	logf_("keys: btn1=%d btn2=%d start=%d up=%d down=%d left=%d right=%d dpadmin=%d dpadlr=%d selmode=%d",
+	      g_map[PK_BTN1], g_map[PK_BTN2], g_map[PK_START], g_map[PK_UP], g_map[PK_DOWN],
+	      g_map[PK_LEFT], g_map[PK_RIGHT], g_dpadmin, g_dpdlr, g_selmode);
+	g_pstage = "audio";
+	if(!g_fake && cfg_audio && !getenv("NOAUDIO")) audio_sweep();
+	if(!g_fake && cfg_audio && !getenv("NOAUDIO"))
+		audio_open(cfg_rate > 0 ? (unsigned)cfg_rate : (unsigned)(av.timing.sample_rate + 0.5));
+	if(g_pcm) audio_ping();
+	g_pstage = "run";
+	fprintf(stderr, "dbg: audio stage done (pcm=%s)\n", g_pcm ? "on" : "off");
+
+	if(frames > 0) {
+		double t0 = now_ms();
+		if(g_fake) {
+			if(fb_open() != 0) { fprintf(stderr, "panel buffer failed\n"); return 8; }
+			/* layout() runs once we know the real picture size (first frame) */
+		}
+		if(fakekeys_active()) { g_infd = -2; keys_baseline(); }   /* self-test path: run the poll loop too */
+		fprintf(stderr, "dbg: loop enter frames=%ld fake=%d\n", frames, g_fake);
+		for(i = 0; i < frames; i++) {
+			g_fidx = (int)i;               /* script frame for FAKEKEYS */
+			input_poll_cb();
+			if(fakekeys_active() && (i == 5 || i == 10 || i == 15 || i == 20 || i == 21 || i == 25 || i == 26 || i == 30 || i == 33 || i == 40 || i == 41 || i == 60 || i == 61 || i == 70 || i == 75))
+				logf_("fkevent i=%ld pk=%04x joy=%04x latch=%04x", i, g_pk, g_joy, g_latch);
+			retro_run();
+			if((i % 10) == 9) fprintf(stderr, "dbg: frame %ld\n", i + 1);
+			if(g_fake && i + 1 == frames) { layout_if_needed(); blit(); }
+		}
+		fprintf(stderr, "dbg: loop done\n");
+		printf("ran %ld frames in %.0f ms (%.1f fps equivalent)\n",
+		       frames, now_ms() - t0, frames * 1000.0 / (now_ms() - t0));
+		rc = g_have_frame ? dump_ppm(rom, g_fw, g_fh) : -1;
+		if(g_fake && g_have_frame) {
+			char pb[600];
+			snprintf(pb, sizeof(pb), "%s.panel.ppm", rom);
+			dump_panel(shot ? shot : pb);
+			printf("panel %dx%d <- core %ux%u at %d,%d scale %dx%d%s\n",
+			       g_fbw, g_fbh, g_fw, g_fh, g_dx, g_dy, g_dw, g_dh,
+			       g_cy ? " (overscan trimmed)" : "");
+		}
+		sram_save();
+		retro_unload_game();
+		retro_deinit();
+		return rc == 0 ? 0 : 7;
+	}
+
+	/* ---------- interactive ---------- */
+	{
+		double frame_ms, acc, t0, lastsave, worst = 0, worst_blit = 0;
+		unsigned long nfr = 0, skipped = 0;
+		int skip = 0;
+		char lb[128];
+
+		if(fb_open() != 0) { fprintf(stderr, "no framebuffer\n"); logline("fb open failed"); return 8; }
+		g_infd = open("/dev/input/event0", O_RDONLY | O_NONBLOCK);
+		keys_baseline();
+		layout();
+		sram_load();
+
+		snprintf(lb, sizeof(lb), "start %s %ux%u -> %dx%d at %d,%d fps=%.2f",
+			 rom, g_fw, g_fh, g_dw, g_dh, g_dx, g_dy, av.timing.fps);
+		logline(lb);
+
+		frame_ms = 1000.0 / (cfg_fps > 1 ? cfg_fps : (av.timing.fps > 1.0 ? av.timing.fps : 60.0));
+		t0 = now_ms();
+		acc = t0;
+		lastsave = t0;
+
+		for(;;) {
+			double tn = now_ms();
+			int quit;
+
+			if(tn - acc >= frame_ms - 1.0) {
+				double t1;
+				int64_t run_start;
+
+				/* quit: physical START + button 2 + UP held for ~1.6s. Three
+				 * keys including a direction is not a combo any game uses; the
+				 * old START+2 and 1+2 variants both fired by accident (B is a
+				 * game button, and 1+2 is pressed together in plenty of games). */
+				{
+					static int combo = 0;
+					uint16_t need = (uint16_t)((1u << PK_START) | (1u << PK_BTN2) |
+					                          (1u << (g_dpadmin ? PK_DOWN : PK_UP)));
+					if((g_pk & need) == need) {
+						if(combo == 96) logline("quit combo START+2+UP fired");
+						if(combo > 96) { quit = 1; break; }
+						combo++;
+					} else combo = 0;
+					quit = 0;
+				}
+
+				run_start = (int64_t)now_ms();
+				retro_run();
+				g_latch = 0;      /* one frame of contact is enough */
+				t1 = now_ms();
+				nfr++;
+				if(t1 - run_start > worst) worst = t1 - run_start;
+
+				{
+					double b0 = now_ms(), bd;
+					if(!cfg_skip || (nfr % (unsigned long)(cfg_skip + 1)) == 0) {
+						layout_if_needed();
+						blit();
+					} else skipped++;
+					bd = now_ms() - b0;
+					if(bd > worst_blit) worst_blit = bd;
+				}
+
+				/* keep a per-run perf trail in log.txt so input lag can be
+				 * traced to a core-limited or a blit-limited frame rate */
+				if((nfr % 120) == 0) {
+					char pb[160];
+					snprintf(pb, sizeof(pb),
+					         "perf n=%lu fps=%.1f core=%.1fms worst=%.1fms blit=%.1fms joy=%04x",
+					         nfr, nfr * 1000.0 / (now_ms() - t0),
+					         (now_ms() - t0) / (double)nfr, worst, worst_blit,
+					         (unsigned)g_joy);
+					logline(pb);
+					worst = 0; worst_blit = 0;
+				}
+
+				/* No adaptive downclock: halving the cadence also halves the
+				 * audio the core produces, so the picture would crawl and the
+				 * sound would drop out. A slow frame just runs late. */
+
+				acc += frame_ms;
+				if(now_ms() - acc > frame_ms * 4) acc = now_ms();
+				if(now_ms() - lastsave > 15000.0) { sram_save(); lastsave = now_ms(); }
+
+				if(quit) break;
+			} else {
+				input_poll_cb();
+				usleep(500);
+			}
+		}
+		sram_save();
+		snprintf(lb, sizeof(lb), "stop frames=%lu skipped=%lu worst=%.1fms avg=%.1fms",
+			 nfr, skipped, worst, (now_ms() - t0) / (double)(nfr ? nfr : 1));
+		logline(lb);
+		logf_("audio: writes=%lu drops=%lu fails=%lu", g_aud_write, g_aud_drop, g_aud_fail);
+	}
+	audio_close();
+	retro_unload_game();
+	retro_deinit();
+	return 0;
+}

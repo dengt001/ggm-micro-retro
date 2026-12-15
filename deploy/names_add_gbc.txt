@@ -1,0 +1,7 @@
+roms/gbc/gbc_zelda_dx.gbc.gz=ZELDA LINK AWAKENING DX
+roms/gbc/gbc_zelda_seasons.gbc.gz=ZELDA ORACLE OF SEASONS
+roms/gbc/gbc_zelda_ages.gbc.gz=ZELDA ORACLE OF AGES
+roms/gbc/gbc_dqm.gbc.gz=DRAGON WARRIOR MONSTERS
+roms/gbc/gbc_pokemon_gold.gbc.gz=POKEMON GOLD
+roms/gbc/gbc_harvest2.gbc.gz=HARVEST MOON GB 2
+roms/fc/fc_super_c.nes.gz=SUPER CONTRA

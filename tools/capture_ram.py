@@ -1,0 +1,3 @@
+import socket,paramiko,subprocess
+from PIL import Image
+ip=subprocess.check_output(['powershell','-NoProfile','-Command','(Get-NetIPAddress -AddressFamily IPv4 -InterfaceIndex 49).IPAddress'],text=True).strip();s=socket.socket();s.bind((ip,0));s.connect(('169.254.215.100',22));t=paramiko.Transport(s);t.start_client();t.auth_none('root');c=t.open_session();c.exec_command('dd if=/dev/fb0 bs=1024 count=238 2>/dev/null');data=c.makefile('rb').read();print('bytes',len(data));im=Image.frombytes('RGBA',(256,238),data,'raw','BGRA');im.convert('RGB').save('prepared/ram-screen.png');print(c.recv_exit_status());t.close()
