@@ -275,6 +275,8 @@ static int cfg_adc_min = 200;      /* ADC window floor (stock maps from ~200) */
 static int cfg_adc_max = 4000;     /* ADC window ceiling (12-bit full scale) */
 static int cfg_boost_pct = 300;    /* max digital gain in percent (300=3x) */
 static char cfg_adc_path[128] = "/sys/devices/soc/1c24800.tp_adc/value";
+static int cfg_wheel_auto = 1;      /* learn min/max from observed travel */
+static int cfg_adc_span = 80;       /* min raw span before auto range is valid */
 static volatile int g_sw_gain_q8 = 256;  /* target gain, Q8 (256 = unity) */
 static pthread_t g_wthr;
 static volatile int g_wrun;
@@ -363,16 +365,32 @@ static int wheel_read_raw(void)
 	return v;
 }
 
+static void wheel_dump_state(int raw, int lo, int hi, float x, int gq, int ready)
+{
+	char p[300];
+	FILE *f;
+	snprintf(p, sizeof(p), "%s/wheel.txt", g_sysdir);
+	f = fopen(p, "w");
+	if(!f) return;
+	fprintf(f, "raw=%d lo=%d hi=%d span=%d ready=%d x=%.3f gq=%d inv=%d "
+	           "boost=%d%% auto=%d\n",
+	        raw, lo, hi, hi - lo, ready, x, gq, cfg_adc_inv,
+	        cfg_boost_pct, cfg_wheel_auto);
+	fclose(f);
+}
+
 static void *wheel_thread(void *arg)
 {
-	int lo = cfg_adc_min, hi = cfg_adc_max;
+	int flo = cfg_adc_min, fhi = cfg_adc_max;
 	int bad_logged = 0, tick = 0;
-	int seen = 0, obs_min = 0, obs_max = 0;
+	int seen = 0, lo = 0, hi = 0;
+	float maxg = cfg_boost_pct / 100.0f;
 	(void)arg;
-	if(hi < lo) { int t = lo; lo = hi; hi = t; }
+	if(fhi < flo) { int t = flo; flo = fhi; fhi = t; }
 
-	logf_("wheel: start path=%s win=%d..%d inv=%d boost=%d%%",
-	      cfg_adc_path, lo, hi, cfg_adc_inv, cfg_boost_pct);
+	logf_("wheel: start path=%s auto=%d fixed=%d..%d span=%d inv=%d boost=%d%%",
+	      cfg_adc_path, cfg_wheel_auto, flo, fhi, cfg_adc_span,
+	      cfg_adc_inv, cfg_boost_pct);
 
 	while(g_wrun) {
 		int raw = wheel_read_raw();
@@ -383,23 +401,43 @@ static void *wheel_thread(void *arg)
 			}
 			break;
 		}
-		if(!seen) { obs_min = obs_max = raw; seen = 1; }
-		else { if(raw < obs_min) obs_min = raw; if(raw > obs_max) obs_max = raw; }
-		if(hi > lo) {
-			float x = (float)(raw - lo) / (float)(hi - lo);
-			float maxg;
+
+		if(cfg_wheel_auto) {
+			/* Learn the endpoints from the user's actual travel this session.
+			 * The FEL/recovery kernel reports a different ADC scale, so a fixed
+			 * 12-bit window cannot be trusted; min/max converge as the wheel is
+			 * turned. First sample seeds both ends. */
+			if(!seen) { lo = hi = raw; seen = 1; }
+			else { if(raw < lo) lo = raw; if(raw > hi) hi = raw; }
+		} else {
+			lo = flo; hi = fhi;
+		}
+
+		{
+			int span = hi - lo;
+			int ready = (span > 0) &&
+			            (!cfg_wheel_auto || span >= cfg_adc_span);
+			float x;
 			int gq;
-			if(x < 0) x = 0; else if(x > 1) x = 1;
-			if(cfg_adc_inv) x = 1.0f - x;
-			/* Linear taper, matching the stock app's mapping (the earlier x^2
-			 * curve collapsed gain through the middle of the travel). */
-			maxg = cfg_boost_pct / 100.0f;
-			gq = (int)(256.0f * maxg * x);
-			if(gq < 0) gq = 0;
+			if(ready) {
+				x = (float)(raw - lo) / (float)span;
+				if(x < 0) x = 0; else if(x > 1) x = 1;
+				if(cfg_adc_inv) x = 1.0f - x;
+				/* Linear mapping, matching the stock app. */
+				gq = (int)(256.0f * maxg * x);
+				if(gq < 0) gq = 0;
+			} else {
+				/* Not turned far enough to calibrate yet: a conservative fixed
+				 * level instead of silence or a division by a tiny span. */
+				x = -1.0f;
+				gq = (int)(256.0f * maxg * 0.5f);
+			}
 			g_sw_gain_q8 = gq;
-			if((tick++ % 8) == 0)
-				logf_("wheel: raw=%d x=%.2f gq=%d obs=%d..%d",
-				      raw, x, gq, obs_min, obs_max);
+			if((tick++ % 8) == 0) {
+				logf_("wheel: raw=%d win=%d..%d ready=%d x=%.2f gq=%d",
+				      raw, lo, hi, ready, x, gq);
+				wheel_dump_state(raw, lo, hi, x, gq, ready);
+			}
 		}
 		usleep(120000);
 	}
@@ -2221,13 +2259,15 @@ int main(int argc, char **argv)
 	cfg_adc_min = cfg_get("adcmin", 200);
 	cfg_adc_max = cfg_get("adcmax", 4000);
 	cfg_boost_pct = cfg_get("boost", 300);
+	cfg_wheel_auto = cfg_get("wheelauto", 1);
+	cfg_adc_span = cfg_get("adcspan", 80);
 	if(cfg_boost_pct < 100) cfg_boost_pct = 100;
 	if(cfg_boost_pct > 600) cfg_boost_pct = 600;
 	cfg_str("adcpath", "/sys/devices/soc/1c24800.tp_adc/value",
 	        cfg_adc_path, sizeof(cfg_adc_path));
-	logf_("wheel cfg: en=%d inv=%d win=%d..%d boost=%d%% path=%s",
-	      cfg_wheel, cfg_adc_inv, cfg_adc_min, cfg_adc_max,
-	      cfg_boost_pct, cfg_adc_path);
+	logf_("wheel cfg: en=%d auto=%d inv=%d win=%d..%d span=%d boost=%d%% path=%s",
+	      cfg_wheel, cfg_wheel_auto, cfg_adc_inv, cfg_adc_min, cfg_adc_max,
+	      cfg_adc_span, cfg_boost_pct, cfg_adc_path);
 	cfg_skip = cfg_get("frameskip", 0);
 	cfg_rate = cfg_get("rate", 0);
 	cfg_fps = cfg_get("fps", 0);
