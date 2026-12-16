@@ -1572,6 +1572,50 @@ static void select_chord_frame(void)
 	}
 }
 
+/* ---- instant save-state hot chords (frontend only) ----
+ * Independent of SELECT synthesis. A short multi-key chord requests a state
+ * save/load; while held, its member keys (including latched taps) are muted so
+ * the game never sees START/d-pad leakage. The actual serialize/unserialize
+ * runs on a frame boundary in the main loop, never inside the input poll. */
+static uint16_t g_st_savemask, g_st_loadmask;
+static int g_st_enable = 1;
+static volatile int g_state_req;   /* 1 = save, 2 = load; consumed by main loop */
+static unsigned g_st_held;         /* bit0 save chord latched, bit1 load chord */
+
+static void state_mute_pk(uint16_t mask)
+{
+	int i, b;
+	for(i = 0; i < PK_COUNT; i++) {
+		if(!(mask & (1u << i))) continue;
+		b = g_map[i];
+		if(b >= 0) {
+			g_joy &= (uint16_t)~(1u << b);
+			g_latch &= (uint16_t)~(1u << b);
+		}
+	}
+}
+
+static void state_chord_frame(void)
+{
+	int hit;
+	if(!g_st_enable) return;
+
+	if(g_st_savemask) {
+		hit = ((g_pk & g_st_savemask) == g_st_savemask);
+		if(hit) {
+			if(!(g_st_held & 1u)) { g_state_req = 1; g_st_held |= 1u; }
+			state_mute_pk(g_st_savemask);
+		} else g_st_held &= ~1u;
+	}
+	if(g_st_loadmask) {
+		hit = ((g_pk & g_st_loadmask) == g_st_loadmask);
+		if(hit) {
+			if(!(g_st_held & 2u)) { g_state_req = 2; g_st_held |= 2u; }
+			state_mute_pk(g_st_loadmask);
+		} else g_st_held &= ~2u;
+	}
+}
+
 static void input_poll_cb(void)
 {
 	static unsigned char raw[KSCAN];
@@ -1668,6 +1712,7 @@ static void input_poll_cb(void)
 			if(sel_hold >= 30) g_joy |= (uint16_t)(1u << EV_SELECT);
 		} else sel_hold = 0;
 	}
+	state_chord_frame(); /* instant save-state chords: mute + request */
 	g_latch |= g_joy;    /* keep a tap shorter than one frame visible */
 }
 
@@ -2083,6 +2128,7 @@ static void pattern_fill(unsigned w, unsigned h)
 
 /* ---------- save ram ---------- */
 static char g_srmpath[512];
+static char g_statepath[512];
 static char g_rompath[512];
 
 static void sram_load(void)
@@ -2118,6 +2164,160 @@ static void set_paths(const char *rom)
 	mkdir(g_sysdir, 0755);
 	mkdir(g_savedir, 0755);
 	snprintf(g_srmpath, sizeof(g_srmpath), "%s/%.*s.srm", g_savedir, (int)n, base);
+	snprintf(g_statepath, sizeof(g_statepath), "%s/%.*s.state", g_savedir, (int)n, base);
+}
+
+/* ---------- instant save states ----------
+ * One slot per ROM, separate from the battery .srm so an experimental or
+ * broken state never touches real save RAM. Layout:
+ *   char magic[8] = "GGMST01"; uint32 version; uint32 payload_size; reserved
+ * followed by the raw retro_serialize() buffer. Temp file + rename = atomic. */
+#define STATE_MAGIC "GGMST01"
+#define STATE_HDR 32
+#define STATE_MAX (4u * 1024u * 1024u)
+
+static int g_osd_frames;
+static uint32_t g_osd_col;
+
+/* Parse a single "START+1+DOWN" group into a PK bitmask; NONE/OFF/empty = 0. */
+static uint16_t state_combo_mask(const char *s)
+{
+	uint16_t m = 0;
+	char name[24];
+	int n, bit;
+	if(!s || !strcasecmp(s, "NONE") || !strcasecmp(s, "OFF")) return 0;
+	while(*s) {
+		while(*s == ' ' || *s == '\t') s++;
+		n = 0;
+		while(*s && *s != '+' && n < (int)sizeof(name) - 1) name[n++] = *s++;
+		while(n > 0 && (name[n-1] == ' ' || name[n-1] == '\t')) n--;
+		name[n] = 0;
+		if(n) { bit = pk_name_bit(name); if(bit) m |= (uint16_t)bit; }
+		if(*s == '+') { s++; continue; }
+		break;
+	}
+	return m;
+}
+
+static void osd_bar(uint32_t col)
+{
+	g_osd_col = col;
+	g_osd_frames = 40;
+}
+
+/* Draw a small centered status bar. Called after blit() on shown frames; the
+ * next blit repaints over it, so it must be redrawn while g_osd_frames > 0. */
+static void osd_draw(void)
+{
+	int x, y, x0, y0, w = 72, h = 10;
+	uint32_t *row;
+	if(g_osd_frames <= 0) return;
+	g_osd_frames--;
+	if(!g_fb || g_fbbpp != 32) return;
+	x0 = g_dx + (g_dw > w ? (g_dw - w) / 2 : 2);
+	y0 = g_dy + 6;
+	if(x0 < 0) x0 = 0;
+	if(y0 < 0) y0 = 0;
+	for(y = y0; y < y0 + h && y < g_fbh; y++) {
+		if(y < 0) continue;
+		row = (uint32_t *)(g_fb + (size_t)y * g_fbstride);
+		for(x = x0; x < x0 + w && x < g_fbw; x++) {
+			if(x >= 0) row[x] = g_osd_col;
+		}
+	}
+	for(x = x0; x < x0 + w && x < g_fbw; x++) {
+		if(x < 0) continue;
+		if(y0 >= 0 && y0 < g_fbh)
+			((uint32_t *)(g_fb + (size_t)y0 * g_fbstride))[x] = 0x00FFFFFFu;
+		if(y0 + h - 1 >= 0 && y0 + h - 1 < g_fbh)
+			((uint32_t *)(g_fb + (size_t)(y0 + h - 1) * g_fbstride))[x] = 0x00FFFFFFu;
+	}
+}
+
+static void state_do_save(void)
+{
+	size_t sz = retro_serialize_size();
+	unsigned char *buf;
+	FILE *f;
+	char tmp[560];
+	uint32_t v;
+
+	if(g_statepath[0] == 0 || sz == 0 || sz > STATE_MAX) {
+		osd_bar(0x00E02020u);
+		logline("state: save rejected (path/size)");
+		return;
+	}
+	buf = (unsigned char *)malloc(STATE_HDR + sz);
+	if(!buf) { osd_bar(0x00E02020u); logline("state: save oom"); return; }
+	memset(buf, 0, STATE_HDR);
+	memcpy(buf, STATE_MAGIC, 8);
+	v = 1;  memcpy(buf + 8,  &v, 4);
+	v = (uint32_t)sz; memcpy(buf + 12, &v, 4);
+	if(!retro_serialize(buf + STATE_HDR, sz)) {
+		free(buf); osd_bar(0x00E02020u); logline("state: serialize failed");
+		return;
+	}
+	snprintf(tmp, sizeof(tmp), "%s.tmp", g_statepath);
+	f = fopen(tmp, "wb");
+	if(!f) {
+		free(buf); osd_bar(0x00E02020u);
+		logf_("state: tmp open failed: %s", strerror(errno));
+		return;
+	}
+	if(fwrite(buf, 1, STATE_HDR + sz, f) != STATE_HDR + sz) {
+		fclose(f); free(buf); osd_bar(0x00E02020u); logline("state: short write");
+		return;
+	}
+	fflush(f);
+	fsync(fileno(f));
+	fclose(f);
+	free(buf);
+	if(rename(tmp, g_statepath) != 0) {
+		osd_bar(0x00E02020u);
+		logf_("state: rename failed: %s", strerror(errno));
+		return;
+	}
+	sram_save();
+	osd_bar(0x0020D040u);
+	logf_("state: saved %u bytes", (unsigned)sz);
+}
+
+static void state_do_load(void)
+{
+	FILE *f;
+	long total;
+	size_t sz, rd;
+	unsigned char *buf;
+	uint32_t ver, hsz;
+
+	if(g_statepath[0] == 0) { osd_bar(0x00E02020u); return; }
+	f = fopen(g_statepath, "rb");
+	if(!f) { osd_bar(0x00E0C000u); logline("state: no slot"); return; }
+	if(fseek(f, 0, SEEK_END) != 0 || (total = ftell(f)) < STATE_HDR) {
+		fclose(f); osd_bar(0x00E02020u); logline("state: bad file"); return;
+	}
+	rewind(f);
+	buf = (unsigned char *)malloc((size_t)total);
+	if(!buf) { fclose(f); osd_bar(0x00E02020u); logline("state: load oom"); return; }
+	rd = fread(buf, 1, (size_t)total, f);
+	fclose(f);
+	if(rd != (size_t)total || memcmp(buf, STATE_MAGIC, 8) != 0) {
+		free(buf); osd_bar(0x00E02020u); logline("state: bad magic/read"); return;
+	}
+	memcpy(&ver, buf + 8, 4);
+	memcpy(&hsz, buf + 12, 4);
+	sz = retro_serialize_size();
+	if(ver != 1 || hsz != sz || (size_t)total != STATE_HDR + sz) {
+		free(buf); osd_bar(0x00E02020u);
+		logf_("state: size mismatch file=%u core=%u", (unsigned)hsz, (unsigned)sz);
+		return;
+	}
+	if(!retro_unserialize(buf + STATE_HDR, sz)) {
+		free(buf); osd_bar(0x00E02020u); logline("state: unserialize failed"); return;
+	}
+	free(buf);
+	osd_bar(0x002080FFu);
+	logf_("state: loaded %u bytes", (unsigned)sz);
 }
 
 /* ---------- rom loading (plain or gzip) ----------
@@ -2387,6 +2587,19 @@ int main(int argc, char **argv)
 	printf("core=%s rom=%s %ux%u fps=%.3f\n", CORE_NAME, g_rompath,
 	       av.geometry.base_width, av.geometry.base_height, av.timing.fps);
 	cfg_audio = cfg_get("audio", 1);
+
+	/* instant save-state chords. NONE/empty disables that side. Physical key
+	 * names: 1/2 are panel buttons (1 maps to libretro B, 2 to A by default). */
+	{
+		char sc[64];
+		g_st_enable = cfg_get("stateenable", 1);
+		cfg_str("statecombo", "START+1+DOWN", sc, sizeof(sc));
+		g_st_savemask = state_combo_mask(sc);
+		cfg_str("loadcombo", "START+1+UP", sc, sizeof(sc));
+		g_st_loadmask = state_combo_mask(sc);
+		logf_("state: en=%d savemask=%04x loadmask=%04x",
+		      g_st_enable, (unsigned)g_st_savemask, (unsigned)g_st_loadmask);
+	}
 	cfg_vol = cfg_get("vol", 50);
 	cfg_wheel = cfg_get("wheel", 1);
 	cfg_adc_inv = cfg_get("adcinv", 0);
@@ -2518,6 +2731,12 @@ int main(int argc, char **argv)
 				run_start = (int64_t)now_ms();
 				retro_run();
 				g_latch = 0;      /* one frame of contact is enough */
+				if(g_state_req) {
+					int req = g_state_req;
+					g_state_req = 0;
+					if(req == 1) state_do_save();
+					else if(req == 2) state_do_load();
+				}
 				t1 = now_ms();
 				nfr++;
 				if(t1 - run_start > worst) worst = t1 - run_start;
@@ -2528,6 +2747,7 @@ int main(int argc, char **argv)
 						layout_if_needed();
 						blit();
 					} else skipped++;
+					osd_draw();
 					bd = now_ms() - b0;
 					if(bd > worst_blit) worst_blit = bd;
 				}
