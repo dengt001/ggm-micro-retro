@@ -48,7 +48,7 @@ python tools/wait_device.py
 ```
 
 - 设备固定地址 `169.254.215.100:22`，**root 空密码，auth_none**（paramiko `Transport.auth_none("root")`）。
-- Windows 侧 RNDIS 网卡是 APIPA 动态地址（2026-12-15 实测为 `169.254.110.153`，历史还出现过 `169.254.97.174`）。
+- Windows 侧 RNDIS 网卡是 APIPA 动态地址（2026-12-15 白天实测为 `169.254.110.153`，历史还出现过 `169.254.97.174`、`169.254.3.190`、`169.254.71.58`，当晚另一次为 `169.254.248.227`）。
   **不要写死本机 IP/网卡号**；`tools/devsh.py`、`wait_device.py` 会自动在“RNDIS/Remote NDIS”网卡上发现 `169.254.*` 地址。
 
 远程执行（整条设备端 shell 用**单引号**包住，避免 PowerShell 吞 `$变量`）：

@@ -1,6 +1,6 @@
 # 按键、组合键与 `retro.cfg` 配置
 
-本文以 v0.9.0 的 `gbsrc/retro/retroapp.c` 为准（`keymap_load()`、输入扫描与退出组合逻辑）。
+本文以 v0.10.0 的 `gbsrc/retro/retroapp.c` 为准（`keymap_load()`、`select_chord_frame()`、输入扫描与退出组合逻辑）。
 配置文件位于设备 `retro/retro.cfg`，`key=value` 文本；画面/边框/调色等可在机内设置菜单修改并自动写回，按键与音量高级项目前需手动编辑。
 
 ## 1. 物理按键与键位映射
@@ -17,25 +17,56 @@
 
 可映射名：`B Y SELECT START UP DOWN LEFT RIGHT A X L R`；`NONE`/`OFF` 表示不映射。
 
-## 2. SELECT 是“组合合成键”，不是没有做
+## 2. SELECT 合成与 chord 手势
 
-因为没有物理 SELECT，固件用“**按住组合约 30 帧（约 0.5 秒）**”软件合成 SELECT；短按不会触发，避免和游戏内正常的 A+B 等同按冲突。
+因为没有物理 SELECT，固件用软件组合合成 SELECT。当前保留旧版长按模式，并在 v0.10.0 新增短按 chord 状态机。
 
-由 `select=` 选择触发手势：
+### 2.1 旧版长按模式（保持兼容）
+
+由 `select=` 选择：
 
 | 取值 | 触发方式 | 备注 |
 | --- | --- | --- |
-| `STARTDIR`（也写作 `START+DIR`，**代码默认**） | 按住 **START + 任一方向键**约 0.5 秒 | 普通点按 START 仍是 START；不占用常用的 A+B，**推荐** |
-| `START` | 按住 START 约 0.5 秒 | 合成 SELECT（START 通路同时存在，部分游戏可能有副作用） |
+| `STARTDIR`（也写作 `START+DIR`，**代码默认**） | 按住 **START + 任一方向键**约 30 帧（约 0.5 秒） | 旧逻辑不抑制原键，长按期间 START/方向可能先被游戏响应 |
+| `START` | 按住 START 约 0.5 秒 | 合成 SELECT（START 通路同时存在，部分游戏有副作用） |
 | `BOTH`（也写作 `AB`） | 同时按住 **BTN1 + BTN2** 约 0.5 秒 | 短按 A+B 不触发，避免误触 |
-| `NONE` / `OFF` | 关闭 SELECT 合成 | **当前设备 `retro.cfg` 显式设为 `NONE`** |
+| `NONE` / `OFF` | 关闭 SELECT 合成 | 不产生 SELECT |
 
-> **现状结论**：SELECT 组合功能在代码里已实现（`STARTDIR/START/BOTH` 三种手势），
-> 但当前设备配置是 `select=NONE`，所以真机上无法产生 SELECT。需要 SELECT 的游戏
-> （例如部分宝可梦作品的菜单/登记操作）可在 FEL 挂载后把 `retro/retro.cfg` 改为
-> `select=STARTDIR`（或 `BOTH`），重新进入游戏生效。
+### 2.2 短按 chord 模式（v0.10.0 新增，实验性）
+
+`select=CHORD`（或 `COMBO`）启用短按组合状态机 `select_chord_frame()`。
+
+| 配置键 | 代码默认 | 说明 |
+| --- | --- | --- |
+| `selectcombo` | `START+LEFT` | 触发组合；`+` 连接同一组的键，`|` 分隔最多 4 组。键名：`START/UP/DOWN/LEFT/RIGHT/A/B/1/2`；其中 `A`=物理 BTN1、`B`=物理 BTN2（按面板物理键，而非重映射后的 libretro 目标） |
+| `selectwindow` | `5` | 以 START 按下为锚的判定窗（核心帧；60fps 下 5 帧约 83ms），允许 0–60，越界回退 5 |
+| `selectswallow` | `1` | 判定窗内屏蔽 START 与组合成员，避免 START 菜单、光标移动先泄漏给游戏 |
+| `selectsend` | `select` | `select`（或 `0`）只发 SELECT；`startselect`（或 `start+select`、`1`）同时发 START+SELECT |
+
+机制要点：
+
+- 以 START 为锚计时；窗口内组合成立则持续输出合成键，未成立则在 START 松开时补发 3 帧 START 脉冲，普通点按 START 不丢。
+- 组合成员只在 START 按住且未超时的窗口内被屏蔽；窗口外的正常方向/动作操作不增加延迟。
+- 旧 `BOTH/START/STARTDIR/NONE` 模式与独立退出组合不受影响；不设置 `select=CHORD` 时行为与 v0.9.0 一致。
+
+> **真机现状（2026-12-15，设备二进制 `ff19d616…`，`select=CHORD`）**：SELECT 注入链路已验证可用（START 子画面切页、按键测试 ROM 计数均正常）。
+> 但 `START+方向` 与“START 菜单内用方向导航”天然共用按键，且 5 帧窗口对两键先后顺序敏感（实测**先按住方向、再按 START** 更容易在 START 首帧凑齐组合），因此这不是最终手势方案。
 >
-> 该选项目前**没有做进机内可视化设置菜单**（待办 #13），只能改配置文件；菜单化与更多组合（如 SELECT+START 退出/快进）是后续工作。
+> 后续方向：把触发动作与输出动作拆开（纯 SELECT / START+SELECT / 原生存档四键宏 / 即时存档分别绑定），候选不占方向时序的短组合（如短按 A+B），支持按 GB/GBC/FC 或单 ROM 区分，并做进机内可视化 SETTINGS。当前 SELECT 配置仍只能手动改 `retro.cfg` 后重进游戏。
+
+### 2.3 常见游戏的存档 / SELECT 操作（手册与真机核对）
+
+- **塞尔达 时空之章 / 大地之章（Oracle）**：可在可操控主画面用 `START+SELECT` 直接呼出存档框（**SAVE & CONTINUE** 保存继续、**SAVE & QUIT** 保存回标题）；也可 START 开菜单后用 SELECT 切到 Essence（精华/心之碎片）页选 **SAVE**。注意 `START+SELECT+A+B` 是软复位，不要顺带按 A/B。
+- **塞尔达 梦见岛 / 梦见岛 DX**：游戏中存档是 **`A+B+START+SELECT` 四键同按**（屏幕闪白后选择保存项；英文版多为 **SAVE & QUIT**，部分版本有 SAVE & CONTINUE）。它**没有** Oracle 的 `START+SELECT` 快捷存档；SELECT 单键在本作用于打开地图。
+  - 在当前 `selectcombo=START+LEFT`、`selectsend=startselect` 的固件上，可先按住**左键**（仅作触发锚，组合期被屏蔽、不会移动）与 **A、B**，最后按下 **START** 并保持约半秒：A/B/START 原样下发，固件补出 SELECT，即凑成四键。2026-12-15 真机用该手法成功呼出存档菜单。
+  - 阵亡后的 Game Over 菜单同样提供 Save and Continue / Save and Quit。
+  - 存档点是最后进入的建筑或迷宫入口，而非当前原地。
+- **宝可梦 金/银/水晶**：可把自行车、钓竿、探宝机等重要道具注册到 SELECT，在地图按 SELECT 一键使用。
+- 电池存档由前端写入 `save/<rombase>.srm`，交互循环每 15 秒及退出时落盘；游戏内存档后停留片刻或正常退出，避免立刻硬断电。即时存档（save state）为独立功能，见仓库任务 #23。
+
+### 2.4 按键测试 ROM
+
+开源按键测试程序 `bbbbbr/gameboy_button_test`（`rom/buttontest.gb`，DMG，65536B；gzip 部署件 3876B，SHA256 `77217c6f24d257703f30c1571d844cd6179fcb41e9ee924c09a6020d6dc5de47`）开机即显示各键计数，可用于核对 SELECT 合成与方向屏蔽。设备菜单名为 `BUTTON TEST`，对应 `roms/gb/gb_btntest.gb.gz`。
 
 ## 3. 退出游戏组合（硬编码，独立于 SELECT）
 
@@ -47,7 +78,7 @@
 
 （若上下轴被 `dpadmin` 翻转，则对应为“下”。）
 
-触发后退出当前游戏回到游戏列表。选用“START + 一个功能键 + 方向”的三键组合，是因为没有游戏会长期使用这种组合；早期的 `START+2`、`1+2` 方案都曾在正常游戏中被误触发，已弃用。该组合当前不可通过配置更改（属于 #13 可扩展范围）。
+触发后退出当前游戏回到游戏列表。选用“START + 一个功能键 + 方向”的三键组合，是因为没有游戏会长期使用这种组合；早期的 `START+2`、`1+2` 方案都曾在正常游戏中被误触发，已弃用。该组合当前不可通过配置更改（属于按键动作可配置化的后续范围）。
 
 ## 4. 画面、边框与调色
 
@@ -79,7 +110,7 @@
 
 - `frameskip`：跳帧（默认 0）。
 - `stretch`：拉伸相关开关（默认 0）。
-- `retro/names.txt`：`roms/<gb|gbc|fc>/<slug>.<ext>.gz=ASCII 显示名`，菜单不支持中文字形。
+- `retro/names.txt`：`roms/<gb|gbc|fc>/<slug>.<ext>.gz=ASCII 显示名`，菜单不支持中文字形；菜单扫描时按实际相对路径（含 `.gz`）精确匹配，每组按显示名排序，`names.txt` 最多 128 行。
 
 ## 7. 生效方式
 

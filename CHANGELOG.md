@@ -2,6 +2,20 @@
 
 本项目变更按里程碑组织；设备二进制哈希、写前备份与真机结论以 `docs/当前状态-STATUS.md` 为准。
 
+## v0.10.0 — 2026-12-16：SELECT 短按 chord 合成（实验性）
+
+- 新增 `select=CHORD`（`COMBO`）短按组合状态机（提交 `fb2c8ee`，`gbsrc/retro/retroapp.c` +143/-9）：
+  - `selectcombo`：`+` 连键、`|` 分隔最多 4 组；`selectwindow` 判定帧；`selectswallow` 抑制窗口内成员键；
+    `selectsend=select|startselect` 选择只发 SELECT 或同步发 START+SELECT。
+  - 未形成组合的快速 START 点按在松开时补发 3 帧 START 脉冲，普通 START 不丢。
+  - 旧 `STARTDIR/START/BOTH/NONE` 模式与硬编码退出组合保持不变；代码默认仍是 `STARTDIR`，不显式配置 `CHORD` 时行为同 v0.9.0。
+- 真机结论（设备二进制 `ff19d616…`，`select=CHORD`）：SELECT 注入、START 子画面切页与开源按键测试 ROM 计数均正常；
+  Oracle《时空/大地之章》`START+SELECT` 快捷存档受 5 帧窗口与两键顺序影响不够稳定；
+  《梦见岛 DX》存档为 `A+B+START+SELECT` 四键，用“方向锚 + A/B + START”可凑出并成功存档。
+- 文档：`docs/CONFIGURATION.md` 重写 SELECT 章节并补各作存档手法、按键测试 ROM；`docs/FEL连接与刷机SOP.md` 补 recovery 实测细节。
+- 已知后续：`START+方向` 与 START 菜单方向导航冲突，将把输出动作拆开并支持存档宏/按平台区分与可视化配置；即时存档（#23）开发中。
+- 发布资产：`gbapp_wheel_v0.10.0_ff19d616_arm`（1752296B，SHA256 `ff19d616bed44157a8672984fcdbd342633dad0890fbe2191119948b07cb22f7`）。
+
 ## 文档更新 — 2026-12-15（master `7a7834c`，仓库转公开）
 
 - 仓库 `dengt001/ggm-micro-retro` 由私有转为 **PUBLIC**；`v0.9.0` Release 与资产保持不变。
