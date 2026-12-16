@@ -2,6 +2,16 @@
 
 本项目变更按里程碑组织；设备二进制哈希、写前备份与真机结论以 `docs/当前状态-STATUS.md` 为准。
 
+## 未发布（master，2026-12-16）：即时存档真机闭环 + 公开刷机指南
+
+- **即时存档（#23，提交 `7c492f6`，`gbsrc/retro/retroapp.c` +220 行）**：
+  - 接入 gambatte `retro_serialize_size/serialize/unserialize`；状态独立存为 `save/<rombase>.state`（`GGMST01` 头 + 版本/载荷长度校验），临时文件 + `rename` 原子替换，存档成功顺带刷一次 `.srm`，与电池存档分离。
+  - 实验热键：默认 `START+1+下` 存档、`START+1+上` 读档（`1`=物理 BTN1/游戏 B）；`stateenable/statecombo/loadcombo` 可配、`NONE` 关闭；命中期间屏蔽成员键与 latch。
+  - 屏顶状态色条（绿=已存、蓝=已读、黄=无档、红=失败），详细原因写 `log.txt`。
+  - 设备试验二进制 `964db779d627c421ad49400a30adafc9a5df6a56854c984a5eb70597552ce85e`（1772816B），2026-12-16 真机确认存档/读档成功；**未单独发 Release**，可按 `docs/BUILD-WSL.md` 从 master 构建。
+  - 已知后续：组合需基本同时按、先按的键可能短暂透传（并入统一判定窗口/点按补发）；单槽、多槽/压缩/容量配额与机内可视化改键待做。
+- **文档**：新增面向外部玩家的 `docs/刷机指南-FLASH.md`（FEL 进入、安全 recovery、备份、增量推送、回滚、空间与常见问题）；`docs/CONFIGURATION.md` 新增第 3 节即时存档；`docs/当前状态-STATUS.md` 更新设备哈希与备份位置。
+
 ## v0.10.0 — 2026-12-16：SELECT 短按 chord 合成（实验性）
 
 - 新增 `select=CHORD`（`COMBO`）短按组合状态机（提交 `fb2c8ee`，`gbsrc/retro/retroapp.c` +143/-9）：

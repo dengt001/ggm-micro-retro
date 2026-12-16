@@ -2,7 +2,15 @@
 
 > 这是接手第一份要读的文件。上下文会被压缩，**一切以本文件记录的实测状态、哈希和备份为准**。
 >
-> **2026-12-16 SELECT chord 真机闭环并发布 v0.10.0，即时存档启动（最新）**：
+> **2026-12-16 即时存档真机存读成功 + 公开刷机指南（最新，master `7c492f6`，未发 Release）**：
+> - 功能：gambatte `retro_serialize*` 单槽状态，`save/<rom>.state`（`GGMST01` 头+版本/长度校验，tmp+rename 原子写，存时刷 `.srm`）；默认热键 `START+1+下` 存 / `START+1+上` 读（`1`=物理 BTN1=游戏 B），`stateenable/statecombo/loadcombo` 可配；屏顶绿/蓝/黄/红色条，日志 `state:`。WSL `feature/save-state` 提交 `7c492f6`（+220），已 fast-forward 到 Windows 克隆 master。
+> - 设备：2026-12-16 经 FEL 推送 `retro/gbapp_arm`=`964db779d627c421ad49400a30adafc9a5df6a56854c984a5eb70597552ce85e`（1772816B，755，回读一致）；用户正常冷启动后**真机确认存档、读档成功**。`retro.cfg` 未改，仍为 v0.10.0 CHORD 配置（SHA `a8676e36…`）。
+> - 备份：写前旧件 `ff19d616…`（v0.10.0）与 cfg 拉回 `backups/state-pre-20261216-092356/`（`gbapp_ff19d616`、`retro.cfg.bak`，哈希双校验）；推送时因 NAND 余量约 1.5MB，旧件先 `mv /tmp/gbapp_ff19d616_pre_state`（tmpfs，重启失，永久副本在本地与 GitHub Release）。归档：`prepared/save-state/gbapp_state_arm`、`save-state-7c492f6.bundle`、`COMMIT_MSG-7c492f6.txt`。
+> - 容量：部署后 `df` 23761K 总 / 20451K 用 / **1518K 可用（93%）**。`.state` 实际字节由 `gb.stateSize()` 按 ROM（含 SRAM/RTC）决定，本次未在 recovery 关闭前取到；下次 FEL 用 `ls -l save/*.state` 与 `grep 'state:' log.txt` 量实测。结论：常玩游戏单槽可接受，不做全量多槽；多槽/压缩/配额待办。
+> - 文档：新增 `docs/刷机指南-FLASH.md`（公开向：FEL、安全 recovery、备份、空间、推送、回滚、FAQ；明确 FEL 底层二进制与 `recovery-safe.uboot` 不随 git 分发及获取方式）；`CONFIGURATION.md` 新增第 3 节并顺延编号；`CHANGELOG.md` 加“未发布”段；README 顶部与 2.5 节更新。
+> - 待办：① 存档 chord 判定窗口/点按补发，解决非同时按时先按键透传；② 多槽/压缩/容量与机内可视化改键（与 SELECT 动作拆分一起做）；③ 下次 FEL 量 state 实测大小并回写本文；④ #30 开机窗口按键旁路、#19 正常系统 RNDIS+dropbear、GB 调色精确对齐。
+>
+> **2026-12-16 SELECT chord 真机闭环并发布 v0.10.0，即时存档启动**：
 > - 代码：chord 实验功能在提交 `fb2c8ee`（`feature/select-chord`，WSL worktree `/root/ggm-chord`），已 fast-forward 合入 Windows 克隆 `master` 并随 v0.10.0 推送；即时存档在 WSL `/root/ggm` 的 `feature/save-state`（发布后快进到最新 master）。
 > - 设备现役 `retro/gbapp_arm`=`ff19d616bed44157a8672984fcdbd342633dad0890fbe2191119948b07cb22f7`（1752296B，chord 件；声音验收/回滚基线 `aa6c702d4d42171b9b0033051910b38b15017c94667ccd002f352bb3ece8550f`，本地 `prepared/gbapp_wheel_auto_arm`、`backups/chord-pre-20261215-122201/`）。
 > - 设备 `retro.cfg`：`select=CHORD`、`selectcombo=START+LEFT`、`selectwindow=5`、`selectswallow=1`、`selectsend=startselect`（cfg SHA `a8676e36eefcc285bbfb3107713249a16cebe03e5cc39262cf94605a9cefc950`；旧 `select=NONE` 基线 SHA `5e819580…`，设备备份 `retro/rollback/retro.cfg.bak-none-pre-chord-20261215`）。

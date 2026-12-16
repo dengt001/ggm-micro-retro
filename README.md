@@ -2,9 +2,9 @@
 
 在红色版 **SEGA Game Gear Micro**（全志 F1C100s / sun3iw1p1，Linux 3.10.65，ARMv5TE，musl 静态用户态）上运行的自研 framebuffer 菜单 + libretro 模拟器前端，以及配套的 FEL 刷机、备份、ROM 打包和设备运维脚本。
 
-> **当前里程碑：v0.9.0（2026-12-15）——GB/GBC 声音与音量滚轮闭环，编译环境落地本地 WSL。**
-> 现役真机验收二进制 `gbapp_wheel_auto_arm`，SHA256
-> `aa6c702d4d42171b9b0033051910b38b15017c94667ccd002f352bb3ece8550f`（1752288 字节，对应源码提交 `10a7dd4`）。
+> **当前 master（2026-12-16）：即时存档已真机存读验证（提交 `7c492f6`，试验二进制 `964db779…`，尚未单独发 Release）。**
+> 最新 Release 为 **v0.10.0**（SELECT 短按 chord，二进制 `ff19d616…`）；声音验收基线为 v0.9.0 `aa6c702d…`。
+> **刷机 / 更新 / 回滚请看 [`docs/刷机指南-FLASH.md`](docs/刷机指南-FLASH.md)。**
 
 ---
 
@@ -64,6 +64,14 @@ scripts/setup-wsl.sh    WSL 一键准备工具链+预编译依赖并构建
 
 > 仓库**不包含** ROM 全集、NAND 镜像、备份、工具链、`*.o/*.a`、`prepared/` 历史二进制。
 > 这些体积大或含版权/设备专有内容；构建依赖通过 Release 资产或脚本获取，见 `docs/BUILD-WSL.md`。
+
+---
+
+## 2.5 刷机与设备更新
+
+通过 FEL + 安全恢复系统备份、推送 `gbapp_arm`/ROM/配置、校验与回滚的完整步骤，见
+[`docs/刷机指南-FLASH.md`](docs/刷机指南-FLASH.md)；键位、即时存档与 `retro.cfg` 见
+[`docs/CONFIGURATION.md`](docs/CONFIGURATION.md)。
 
 ---
 
