@@ -69,6 +69,9 @@ scripts/setup-wsl.sh    WSL 一键准备工具链+预编译依赖并构建
 
 ## 2.5 刷机与设备更新
 
+先了解整机硬件、原厂/社区固件、FEL 启动链路与本项目架构，见
+[`docs/GAME-GEAR-MICRO-完全介绍.md`](docs/GAME-GEAR-MICRO-完全介绍.md)。
+
 通过 FEL + 安全恢复系统备份、推送 `gbapp_arm`/ROM/配置、校验与回滚的完整步骤，见
 [`docs/刷机指南-FLASH.md`](docs/刷机指南-FLASH.md)；键位、即时存档与 `retro.cfg` 见
 [`docs/CONFIGURATION.md`](docs/CONFIGURATION.md)。

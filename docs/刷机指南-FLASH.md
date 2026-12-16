@@ -86,16 +86,33 @@ py -3 -m pip install paramiko
 
 ---
 
-## 2. 首次准备：从哪里得到底层引导文件
+## 2. 首次准备：脚本、引导文件与下载来源
 
-本仓库不分发完整厂商固件。可按以下顺序准备：
+### 2.1 本项目可直接下载的部分
 
-1. **厂商救援/升级包**：如果你有该机型的 Windows 升级工具或固件包（社区常见命名如 `GGMCFW`），从中取出 `sunxi-fel`、`sunxi-spl.bin`、`u-boot-*`、`dram_para.bin`、`env_blob.bin`、`devicetree.dtb`、`soc-cfg.bin`、`uImage` 等，放到第 1.3 节的 `bootkit/` 目录。
-2. **安全 recovery 根文件系统**：本项目使用的 `recovery-safe` 是一个“不自动格式化 NAND、启动 dropbear SSH”的精简 initramfs/根。历史上由设备原厂 recovery 改造（移除自动 mkfs 的 fs-setup 逻辑、加入 SSH 与挂载工具）。可参考 `docs/FEL连接与刷机SOP.md` 与 `tools/` 下的历史打包脚本自行制作；若维护者在 Release 提供 `flash-kit` 资产，直接按其说明解压到 `tools/` 即可。
-3. **应用与资源**：
-   - 稳定二进制：Release 中的 `gbapp_wheel_*_arm`（下载后可重命名为 `gbapp_arm`）。
-   - 菜单程序 `menulauncher_arm`、FC 核心 `nesapp_arm`、边框素材、`retro.cfg`、`names.txt` 等：参考 `deploy/` 模板与历史部署包结构。
-   - ROM 自行准备为 `.gb/.gbc/.nes` 并可用 gzip 压缩（`.gz`），放到 `retro/roms/<gb|gbc|fc>/`；显示名由 `retro/names.txt` 映射。
+- 源码与全部文本脚本：本仓库 `gbsrc/`、`deploy/`、`tools/*.py`、`tools/fel_boot_safe.bat`。
+- 不想克隆仓库时，可在 **v0.10.0 Release** 下载纯脚本包（仅 Python/Bat 与说明，约 10 KB，**不含**任何引导二进制、固件或 ROM）：
+  - <https://github.com/dengt001/ggm-micro-retro/releases/download/v0.10.0/ggm-flash-scripts_20261216.zip>
+  - SHA256：`6669d367123f6d754d91f68e39e70f501e92ac8497b1a81ad665b169e68fd2bf`
+  - 解压得到 `wait_device.py`、`devsh.py`、`push_chunk.py`、`pull_file.py`、`backup_nande.py`、`write_app_patch.py`、`fel_boot_safe.bat` 与说明；再按第 1.3 节自行建立 `GGMCFW-archive/bin/bootkit/` 目录，并 `pip install paramiko`。
+- 稳定模拟器二进制 `gbapp_wheel_*_arm` 也在同一 Release 页面；master 上的新功能（如即时存档）可能尚未发 Release，需按 [`BUILD-WSL.md`](BUILD-WSL.md) 自行构建。
+
+### 2.2 需要自行获取、本项目不分发的部分
+
+| 组件 | 建议来源 | 说明 |
+| --- | --- | --- |
+| `sunxi-fel` | 开源 [sunxi-tools](https://github.com/linux-sunxi/sunxi-tools)；FEL 协议与 `sunxi-fel uboot` 用法见 [U-Boot 官方 FEL 文档](https://docs.u-boot.org/en/v2022.07/board/allwinner/sunxi.html) | GPL 开源；可用发行版包或自行编译的 Windows 构建，记录版本与校验值 |
+| SPL/U-Boot、`uImage`、`devicetree.dtb`、`soc-cfg.bin`、`dram_para.bin`、`env_blob.bin` 等 | 与本机匹配的厂商升级/救援包；或已公开的同机型开源移植，如司徒 [`steward-fu/ggm`](https://github.com/steward-fu/ggm/releases) 与其[研究帖](https://whycan.com/t_7909.html) | 必须匹配 F1C100s/sun3iw1p1、内存与屏参，不要混用其他全志机型；开源仓库发布的整卡镜像也不等同于上述零散 bootkit 文件 |
+| 原厂 `app`/`assets.bin`/`DATE*`、GGMCFW 安装器、`recovery_rootfs` 等 | 你合法持有设备对应的原厂升级程序/固件包，或刷机前对本机分区的完整备份 | 版权与来源不明，本项目不提供下载，也无法核验第三方包签名；早期社区工具可参考 [Team Mupung/GGMCFW/Gamp 讨论](https://www.resetera.com/threads/the-game-gear-micro-has-finally-been-hacked.520299/)，其中链接与文件需自行甄别 |
+| `recovery-safe.uboot` | 用匹配的内核/设备树加“不自动 mkfs、启动 dropbear”的 initramfs 自行制作，或从自己的历史备份/可信救援环境提取 | 含厂商内核与根文件系统且与批次绑定，本仓库不直接分发成品；本机历史文件指纹见第 1.3 节，仅供你核对自有文件 |
+| 游戏 ROM、封面、`save/` 存档 | 自行合法准备与备份 | 本项目不提供任何游戏 |
+
+> **关于“下载地址”的诚实说明**：本项目历史工作目录中出现过 `20211118_TMP_GGMCFWv1.0.7z` 等第三方归档文件名，但那只是**本地文件名，不是可公开访问的下载地址**；目前没有可核验的 GGMCFW 官方下载 URL，因此不在文档中编造链接。对自己最可靠的来源，永远是刷机前对本机 `nandd/nande/nandh` 等分区做的完整备份（见第 3 节）。
+
+### 2.3 应用与资源
+
+- 菜单程序 `menulauncher_arm`、FC 核心 `nesapp_arm`、边框素材、`retro.cfg`、`names.txt` 等：参考 `deploy/` 模板与历史部署包结构。
+- ROM 自行准备为 `.gb/.gbc/.nes` 并可用 gzip 压缩（`.gz`），放到 `retro/roms/<gb|gbc|fc>/`；显示名由 `retro/names.txt` 映射。
 
 > 若你拿到的是别人打包好的整机 `retro/` 目录 zip，通常只需按第 6、7 节把对应文件推送到 `/tmp/ggm-e/retro/`，不必动其他分区。
 
