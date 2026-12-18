@@ -2,8 +2,8 @@
 
 在红色版 **SEGA Game Gear Micro**（全志 F1C100s / sun3iw1p1，Linux 3.10.65，ARMv5TE，musl 静态用户态）上运行的自研 framebuffer 菜单 + libretro 模拟器前端，以及配套的 FEL 刷机、备份、ROM 打包和设备运维脚本。
 
-> **当前 master（2026-12-18）：GB/GBC、FC、NGP、PCE 四套核心已接入，PCE 音频/帧率调优真机闭环。**
-> 最新 Release 仍为 **v0.10.0**（SELECT 短按 chord）；PCE 最新真机二进制 `7187f7d8…`（尚未单独发 Release）。
+> **当前 Release：v0.11.0（2026-12-18）：GB/GBC、FC、NGP、PCE 四套核心已接入，PCE 音频/帧率调优真机闭环。**
+> Release 资产包含 GB/GBC 存档版、FC 音频版、NGP、PCE 最终稳帧版与多核心菜单；SELECT chord 仍可使用 v0.10.0 说明与配置。
 > **刷机 / 更新 / 回滚请看 [`docs/刷机指南-FLASH.md`](docs/刷机指南-FLASH.md)。**
 
 ---
@@ -13,7 +13,7 @@
 | 平台 | 状态 | 说明 |
 | --- | --- | --- |
 | **GB / GBC** | ✅ 主线，可玩 | Gambatte 核心；声音、软件音量滚轮、画面 fit/1:1、外框、调色盘菜单、即时存档均已落地 |
-| **FC（NES）** | ✅ 可玩（精简保留） | QuickNES 核心；2026-12 修复声音与中文改版兼容，当前仅留少量测试 ROM |
+| **FC（NES）** | ✅ 可玩（精简保留） | QuickNES 核心；已接入复用 `STOCK_NOMIX` / PCM 软件增益链路的构建，当前仅留少量测试 ROM |
 | **NGP / NGPC** | ✅ 可玩（测试阶段） | RACE 核心；当前仅留少量测试 ROM，文档与清单待补 |
 | **PCE（PC Engine）** | ✅ 可玩（30fps 隔帧呈现） | beetle-pce-fast 核心；声音连续，画面稳定 30fps（受屏幕刷新固定 6.7ms 开销限制），详见 `docs/PCE移植与性能调优-20261218.md` |
 | **MD / SMS** | ❌ 已移除 | 缩放/兼容/性能不理想，ROM 与核心不再随包维护 |

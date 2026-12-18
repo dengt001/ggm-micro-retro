@@ -2,7 +2,11 @@
 
 本项目变更按里程碑组织；设备二进制哈希、写前备份与真机结论以 `docs/当前状态-STATUS.md` 为准。
 
-## 未发布（master，2026-12-18）：NGP / PCE 核心接入 + PCE 音频/帧率调优 + ext4 修复
+## v0.11.0 — 2026-12-18：NGP / PCE 核心接入、PCE 稳帧与 GB 即时存档
+
+本版本汇总 2026-12-16 至 2026-12-18 的真机验证成果。设备写入前仍须按刷机指南完成整分区与存档备份；下列二进制为对应真机验证/设备回读版本。
+
+### NGP / PCE 与系统修复
 
 - **NGP/NGPC（RACE 核心，`ngpapp_arm`）**：菜单新增 NGP 分组与第三核心路由，支持 `.ngp/.ngc/.npc`；测试 ROM 真机验证正常（含即时存档），后续按容量精简。
 - **PCE（beetle-pce-fast，`pceapp_arm`）**：菜单新增 PCE 分组与第四核心路由；核心固定 `2e08e70fdb558ad865b738d48ffab5b03c4716e7`，补丁 `pce-plain-info-data.patch`（无 GAME_INFO_EXT 时用 plain buffer）与 `pce-frameskip-cap.patch`；新增 `gbsrc/retro/build_pce_wheel.sh`、`pce_sources.mk`。真机 6 个测试 ROM 可进可玩。
@@ -14,14 +18,27 @@
 - **日志与调试**：启动新增 `audskip: core=.. low=.. high=.. per=.. buf=.. undercfg=.. half=..`、`fb: WxH bpp=.. stride=..`；`perf` 行新增 `avg/run/max/avgblit/bmax/vid/vnull/bskip/und/aud=last/min`，用于区分核心仿真、写屏、刷新与音频水位。
 - **配置/默认值**：新增 `coreframeskip`（PCE 默认 1=auto）、`audperiod`/`audbuf`（PCE 默认 1024/4096）、`audunder`、`pcehalf`；代码 `boost` 默认改为 500%（设备 `retro.cfg` 仍显式 `boost=300`，本次未改音量）。
 - **文档/构建**：新增 `docs/PCE移植与性能调优-20261218.md`；补入 `build_pce_wheel.sh`、`build_ngp_wheel.sh`、`build_menu.sh`、`pce_sources.mk`、`patches/` 以及 `tools/{pce,ngp}_x86_smoke.sh`、`tools/menu_scan_smoke.sh`、`deploy/app_boot_fast.sh`。
+- **FC（QuickNES）**：新增 `build_nes_wheel.sh`，复用 GB 侧已验证的 `STOCK_NOMIX`、PCM 样本侧增益与音量链路；发布 FC 真机测试二进制 `3c5a253d23bc26a2b23f224772f1b4981e4c41814cb60222f66af12c7d1cf2f3`（1,719,672B）。FC 仍按精简测试 ROM 范围维护。
 
-## 未发布（master，2026-12-16）：即时存档真机闭环 + 公开刷机指南
+### v0.11.0 发布资产
+
+| 发布文件 | 大小（字节） | SHA256 |
+| --- | ---: | --- |
+| `gbapp_v0.11.0_964db779_arm` | 1,772,816 | `964db779d627c421ad49400a30adafc9a5df6a56854c984a5eb70597552ce85e` |
+| `nesapp_v0.11.0_3c5a253d_arm` | 1,719,672 | `3c5a253d23bc26a2b23f224772f1b4981e4c41814cb60222f66af12c7d1cf2f3` |
+| `ngpapp_v0.11.0_6a119438_arm` | 978,220 | `6a119438c6d9516076ad10ab51a4dd53846d7c3aaab987b5e78ac2a06b7723de` |
+| `pceapp_v0.11.0_7187f7d8_arm` | 2,954,076 | `7187f7d81bc3cab278c7e0b35b25360e2d1070e99378b8c2b8aa0b59eb392f92` |
+| `menulauncher_v0.11.0_af27a443_arm` | 67,308 | `af27a443daf4d4901f00fb9cb2192f07d208ce72aff37658b8105dc0ef6f4415` |
+
+菜单二进制包含 `fc/gb/gbc/ngp/pce` 分组与核心路由；设备 `retro.cfg`、`names.txt`、存档和 ROM 不随 Release 二进制分发。
+
+### 2026-12-16：即时存档真机闭环 + 公开刷机指南
 
 - **即时存档（#23，提交 `7c492f6`，`gbsrc/retro/retroapp.c` +220 行）**：
   - 接入 gambatte `retro_serialize_size/serialize/unserialize`；状态独立存为 `save/<rombase>.state`（`GGMST01` 头 + 版本/载荷长度校验），临时文件 + `rename` 原子替换，存档成功顺带刷一次 `.srm`，与电池存档分离。
   - 实验热键：默认 `START+1+下` 存档、`START+1+上` 读档（`1`=物理 BTN1/游戏 B）；`stateenable/statecombo/loadcombo` 可配、`NONE` 关闭；命中期间屏蔽成员键与 latch。
   - 屏顶状态色条（绿=已存、蓝=已读、黄=无档、红=失败），详细原因写 `log.txt`。
-  - 设备试验二进制 `964db779d627c421ad49400a30adafc9a5df6a56854c984a5eb70597552ce85e`（1772816B），2026-12-16 真机确认存档/读档成功；**未单独发 Release**，可按 `docs/BUILD-WSL.md` 从 master 构建。
+  - 设备二进制 `964db779d627c421ad49400a30adafc9a5df6a56854c984a5eb70597552ce85e`（1772816B），2026-12-16 真机确认存档/读档成功，并作为 v0.11.0 发布资产。
   - 已知后续：组合需基本同时按、先按的键可能短暂透传（并入统一判定窗口/点按补发）；单槽、多槽/压缩/容量配额与机内可视化改键待做。
 - **文档**：新增面向外部玩家的 `docs/刷机指南-FLASH.md`（FEL 进入、安全 recovery、备份、增量推送、回滚、空间与常见问题）；`docs/CONFIGURATION.md` 新增第 3 节即时存档；`docs/当前状态-STATUS.md` 更新设备哈希与备份位置。
 
