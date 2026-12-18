@@ -136,16 +136,27 @@
 | `adcinv` | `0` | 方向反转；本机物理方向需要 `1` |
 | `adcmin` / `adcmax` | `200` / `4000` | 手动 ADC 量程（关闭自动学习时使用） |
 | `adcspan` | `80` | 判定有效行程的最小跨度，未建立量程前给保守增益 |
-| `boost` | `300` | 最大数字增益百分比（300 = 3×，带削波钳制） |
+| `boost` | `500` | 最大数字增益百分比（500 = 5×，带削波钳制）；设备当前 `retro.cfg` 显式 `boost=300` |
 | `adcpath` | `/sys/devices/soc/1c24800.tp_adc/value` | 音量轮 ADC 节点 |
 
 运行期会周期性覆盖写 `retro/wheel.txt`（`raw/lo/hi/span/ready/x/gq/inv/boost/auto`），FEL 拉取即可免重编标定。声音方案根因（不能打开 ALSA mixer，只能 PCM 侧增益）见 `../README.md` 与 `声音问题移交-20261215.md`。
 
 ## 7. 性能与游戏列表
 
-- `frameskip`：跳帧（默认 0）。
-- `stretch`：拉伸相关开关（默认 0）。
-- `retro/names.txt`：`roms/<gb|gbc|fc>/<slug>.<ext>.gz=ASCII 显示名`，菜单不支持中文字形；菜单扫描时按实际相对路径（含 `.gz`）精确匹配，每组按显示名排序，`names.txt` 最多 128 行。
+| 键 | 默认 | 说明 |
+| --- | --- | --- |
+| `frameskip` | `0` | 前端显示抽稀：`0` 每帧都画，`1` 每两帧画一次（只省 blit，不省核心仿真） |
+| `stretch` | `0` | 拉伸相关开关（默认 0） |
+| `coreframeskip` | PCE=`1`，其它=`0` | 核心视频跳帧：`0` 关闭 / `1` auto（音频水位驱动）/ `2` manual（occupancy 阈值）；beetle 补丁把连续跳帧上限降为 1 |
+| `pcehalf` | PCE=`1` | 固定隔帧出画：核心按 59.82Hz 连续跑逻辑与音频，每两帧只渲染/刷新一帧（稳定 30fps 屏幕刷新）；`0` 关闭回到水位迟滞自动策略 |
+| `audperiod` | PCE=`1024` | ALSA hw period（帧），同时作为默认低水位（约 21ms@48kHz） |
+| `audbuf` | PCE=`4096` | ALSA 缓冲帧数（约 85ms@48kHz） |
+| `audunder` | `0` | 可选显式低水位（输出采样帧）；0/缺省按 period 自动；释放水位为 low + 2×period |
+
+> PCE 之所以默认固定隔帧：微基准实测 `/sys/kernel/screen_update/update` 每次写入约 6.7ms（CPU 5.3ms），加上 PCE 仿真约 10–12ms，满帧 60Hz 无法塞进 16.7ms 帧预算；固定隔帧可避免自动跳帧在“满帧→掉速→缓冲耗尽→跳帧回血”间震荡导致的周期性声音卡顿。详见 `docs/PCE移植与性能调优-20261218.md`。
+
+- `retro/names.txt`：`roms/<fc|gb|gbc|ngp|pce>/<slug>.<ext>.gz=ASCII 显示名`，菜单不支持中文字形；菜单扫描时按实际相对路径（含 `.gz`）精确匹配，每组按显示名排序，`names.txt` 最多 128 行。
+- `retro/log.txt` 的 `perf` 行（每 120 帧一条）包含 `avg/run/max/avgblit/bmax/vid/vnull/bskip/und/aud=last/min`，可用于区分核心仿真、写屏、刷新与音频水位瓶颈；启动时还有 `audskip:`（核心跳帧策略参数）与 `fb:`（分辨率/bpp/stride）。
 
 ## 8. 生效方式
 

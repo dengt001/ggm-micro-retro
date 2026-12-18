@@ -193,7 +193,7 @@ static double g_lastkey_t;
 /* on the handheld nande is mounted at /mnt/UDISK/system; in the FEL
    recovery system the same tree shows up somewhere else, so keep it configurable */
 static char g_root[ROMROOT_MAX] = "/mnt/UDISK/system/retro";
-static const char *CORE_NAME[2] = { "nesapp_arm", "gbapp_arm" };
+static const char *CORE_NAME[4] = { "nesapp_arm", "gbapp_arm", "ngpapp_arm", "pceapp_arm" };
 
 /* ---------- framebuffer ---------- */
 static unsigned char *g_fb;
@@ -505,7 +505,9 @@ static const struct group GROUPS[] = {
 	{ "fc",  "FC",  0, 0xE05858 },
 	{ "gb",  "GB",  1, 0x66B266 },
 	{ "gbc", "GBC", 1, 0xB070D0 },
-	/* MD and SMS dropped on purpose: only GB/GBC/FC are kept on this build. */
+	{ "ngp", "NGP", 2, 0x4FA8E0 },
+	{ "pce", "PCE", 3, 0xE89040 },
+	/* MD/SMS dropped on purpose; NGP uses RACE, PCE uses Beetle PCE Fast. */
 };
 
 static int is_rom(const char *name, int core)
@@ -516,6 +518,10 @@ static int is_rom(const char *name, int core)
 	if(core == 0) return n > 4 && !strncasecmp(name + n - 4, ".nes", 4);
 	if(core == 1) return (n > 3 && !strncasecmp(name + n - 3, ".gb", 3)) ||
 	                    (n > 4 && !strncasecmp(name + n - 4, ".gbc", 4));
+	if(core == 2) return (n > 4 && !strncasecmp(name + n - 4, ".ngp", 4)) ||
+	                    (n > 4 && !strncasecmp(name + n - 4, ".ngc", 4)) ||
+	                    (n > 4 && !strncasecmp(name + n - 4, ".npc", 4));
+	if(core == 3) return n > 4 && !strncasecmp(name + n - 4, ".pce", 4);
 	return 0;
 }
 

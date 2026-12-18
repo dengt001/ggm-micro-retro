@@ -18,6 +18,7 @@ int snd_pcm_start(void *pcm) { (void)pcm; return 0; }
 int snd_pcm_recover(void *pcm, int err, int silent) { (void)pcm;(void)err;(void)silent; return 0; }
 long snd_pcm_writei(void *pcm, const void *buf, unsigned long n) { (void)pcm;(void)buf; return (long)n; }
 long snd_pcm_avail_update(void *pcm) { (void)pcm; return 0; }
+int snd_pcm_delay(void *pcm, long *delayp) { (void)pcm; if(delayp)*delayp=0; return 0; }
 int snd_pcm_state(void *pcm) { (void)pcm; return 0; }
 int snd_pcm_drain(void *pcm) { (void)pcm; return 0; }
 int snd_pcm_close(void *pcm) { (void)pcm; return 0; }

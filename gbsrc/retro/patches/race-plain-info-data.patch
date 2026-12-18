@@ -1,0 +1,22 @@
+diff --git a/libretro/libretro.c b/libretro/libretro.c
+index b24fdf3..b569966 100755
+--- a/libretro/libretro.c
++++ b/libretro/libretro.c
+@@ -603,6 +603,17 @@ bool retro_load_game(const struct retro_game_info *info)
+       content_path[sizeof(content_path) - 1] = '\0';
+    }
+ 
++   /* ggm-plain-info-data-fallback
++    * Frontends without GET_GAME_INFO_EXT still pass the loaded content
++    * in info->data. Use it; otherwise this core fopen()s info->path, which
++    * does not exist for gz/in-memory loads and crashes on open failure. */
++   if (content_data == NULL && info != NULL &&
++       info->data != NULL && info->size > 0)
++   {
++      content_data = (const unsigned char *)info->data;
++      content_size = info->size;
++   }
++
+    environ_cb(RETRO_ENVIRONMENT_SET_INPUT_DESCRIPTORS, desc);
+ 
+    /* If a previous load left a screen allocated (e.g. frontend re-loads

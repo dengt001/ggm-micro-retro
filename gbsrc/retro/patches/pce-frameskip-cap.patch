@@ -1,0 +1,12 @@
+diff --git a/libretro.c b/libretro.c
+--- a/libretro.c
++++ b/libretro.c
+@@ -1715,7 +1715,7 @@ static unsigned retro_audio_buff_occupancy = 0;
+ static bool retro_audio_buff_underrun      = false;
+ /* Maximum number of consecutive frames that
+  * can be skipped */
+-#define FRAMESKIP_MAX 30
++#define FRAMESKIP_MAX 1
+ 
+ static unsigned audio_latency              = 0;
+ static bool update_audio_latency           = false;

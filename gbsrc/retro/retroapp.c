@@ -50,31 +50,45 @@
 static uint32_t *g_frame;
 static unsigned g_fw, g_fh, g_pitch;
 static enum retro_pixel_format g_pixfmt = RETRO_PIXEL_FORMAT_0RGB1555;
+/* Fast path for RGB565 cores (PCE, GB, ...): keep the core's surface pointer
+ * instead of converting every pixel into g_frame. Valid until next retro_run. */
+static const uint16_t *g_src16;
+static unsigned g_src16_pitch;      /* in uint16 pixels */
+static int g_src16_ok;
 static int g_have_frame;
+/* g_vid_new is set only when the core delivers real pixels for the current
+ * retro_run(). A core-driven frameskip calls back with data=NULL (or delivers
+ * no frame at all), so the main loop can avoid re-blitting the old picture. */
+static int g_vid_new;
+static unsigned long g_vid_frames;   /* real video frames received */
+static unsigned long g_vid_null;     /* explicit NULL frameskip callbacks */
+static unsigned long g_blit_skip;    /* frontend duplicate blits avoided */
+static unsigned long g_aud_und;      /* low-water reports sent to the core */
 static int g_scale = 0;      /* 0 = auto fit */
 static int g_xoff = -1, g_yoff = -1;
 
 static void video_refresh(const void *data, unsigned width, unsigned height, size_t pitch)
 {
-	if(!data) return;
+	if(!data) { g_vid_null++; return; }
 	if(width > CORE_MAX_W || height > CORE_MAX_H) return;  /* never record a size we cannot store */
 	g_fw = width;
 	g_fh = height;
 	g_pitch = (unsigned)pitch;
-	{
+	if(g_pixfmt == RETRO_PIXEL_FORMAT_RGB565) {
+		/* Zero-copy: blit() reads the core's RGB565 surface directly. Saves a
+		 * full RGB565 -> XRGB8888 conversion pass on every frame. */
+		g_src16 = (const uint16_t *)data;
+		g_src16_pitch = (unsigned)(pitch / 2);
+		g_src16_ok = 1;
+	} else {
 		const uint8_t *src = (const uint8_t *)data;
 		unsigned y, x;
+		g_src16_ok = 0;
 		for(y = 0; y < height; y++) {
 			const uint8_t *row = src + (size_t)y * pitch;
 			uint32_t *dst = g_frame + (size_t)y * CORE_MAX_W;
 			if(g_pixfmt == RETRO_PIXEL_FORMAT_XRGB8888) {
 				memcpy(dst, row, (size_t)width * 4);
-			} else if(g_pixfmt == RETRO_PIXEL_FORMAT_RGB565) {
-				const uint16_t *s = (const uint16_t *)row;
-				for(x = 0; x < width; x++) {
-					uint16_t c = s[x];
-					dst[x] = (uint32_t)(((c >> 11) & 0x1f) << 19 | ((c >> 5) & 0x3f) << 10 | (c & 0x1f) << 3);
-				}
 			} else {
 				const uint16_t *s = (const uint16_t *)row;
 				for(x = 0; x < width; x++) {
@@ -85,6 +99,8 @@ static void video_refresh(const void *data, unsigned width, unsigned height, siz
 		}
 	}
 	g_have_frame = 1;
+	g_vid_frames++;
+	g_vid_new = 1;
 }
 
 static double now_ms(void);
@@ -237,6 +253,7 @@ extern long snd_pcm_writei(snd_pcm_t *pcm, const void *buf, unsigned long size);
 extern int snd_pcm_recover(snd_pcm_t *pcm, int err, int silent);
 extern int snd_pcm_drain(snd_pcm_t *pcm);
 extern long snd_pcm_avail_update(snd_pcm_t *pcm);
+extern int snd_pcm_delay(snd_pcm_t *pcm, long *delayp);
 extern int snd_pcm_close(snd_pcm_t *pcm);
 extern const char *snd_strerror(int errnum);
 
@@ -263,6 +280,24 @@ static volatile int g_arun;
 static int16_t g_stage[256 * 2];
 static unsigned g_stage_n;
 static int cfg_audio = 1, cfg_skip, cfg_rate, cfg_fps, cfg_stretch, cfg_vol = 50;
+/* ALSA hw period/buffer in frames; 0 keeps the stock 200/1600. Slow cores with
+ * per-frame spikes (PCE ~24-47ms) need a larger buffer to avoid underrun pops. */
+static int cfg_aud_per, cfg_aud_buf;
+/* Core-driven video frameskip (beetle-pce-fast pce_fast_frameskip):
+ * 0 off / 1 auto (underrun-likely) / 2 manual (occupancy threshold). */
+static int cfg_core_fskip = 1;
+static int cfg_pce_half = 0;      /* PCE: deterministic 1-in-2 rendered frame */
+/* Optional explicit LOW watermark in output-rate frames for the TOTAL audible
+ * buffer (app ring + queued ALSA frames). 0 derives it from one ALSA period.
+ * g_aud_high is the hysteresis release mark. */
+static int cfg_aud_under = 0;
+static unsigned long g_aud_low, g_aud_high;
+static volatile long g_alsa_delay;   /* frames queued in ALSA, writer thread */
+static int g_aud_latch;              /* hysteretic underrun request state */
+static unsigned long g_aud_min;      /* min total level since last perf line */
+#if defined(RETRO_ENVIRONMENT_SET_AUDIO_BUFFER_STATUS_CALLBACK)
+static retro_audio_buffer_status_callback_t g_audstat_cb;
+#endif
 
 /* ---- software volume driven by the hardware wheel (tp_adc) ----
  * The stock app never opens an ALSA mixer; it reads the resistive wheel via
@@ -273,7 +308,7 @@ static int cfg_wheel = 1;          /* poll tp_adc wheel */
 static int cfg_adc_inv = 0;        /* 1 = ADC value grows as volume decreases */
 static int cfg_adc_min = 200;      /* ADC window floor (stock maps from ~200) */
 static int cfg_adc_max = 4000;     /* ADC window ceiling (12-bit full scale) */
-static int cfg_boost_pct = 300;    /* max digital gain in percent (300=3x) */
+static int cfg_boost_pct = 500;    /* max digital gain in percent (500=5x) */
 static char cfg_adc_path[128] = "/sys/devices/soc/1c24800.tp_adc/value";
 static int cfg_wheel_auto = 1;      /* learn min/max from observed travel */
 static int cfg_adc_span = 80;       /* min raw span before auto range is valid */
@@ -343,7 +378,14 @@ static void *audio_thread(void *arg)
 		rc = snd_pcm_writei(g_pcm, buf, take);
 		if(rc < 0) {
 			if(snd_pcm_recover(g_pcm, (int)rc, 1) < 0) g_aud_fail++;
-		} else if((unsigned)rc < take) g_aud_drop += take - (unsigned)rc;
+			g_alsa_delay = 0;
+		} else {
+			long dl = 0;
+			if((unsigned)rc < take) g_aud_drop += take - (unsigned)rc;
+			/* delay = frames still queued in the ALSA buffer (not yet heard).
+			 * Only this writer thread touches the PCM handle, so query here. */
+			if(snd_pcm_delay(g_pcm, &dl) == 0 && dl >= 0) g_alsa_delay = dl;
+		}
 	}
 	return NULL;
 }
@@ -715,7 +757,9 @@ static snd_pcm_t *open_stock_pcm(const char *dev, unsigned want, unsigned *got_r
 	snd_pcm_t *pcm = NULL;
 	unsigned char hwbuf[1024] __attribute__((aligned(16)));
 	void *hw = hwbuf;
-	unsigned rate = want, per = 200, buf = 1600;
+	unsigned rate = want;
+	unsigned long per = cfg_aud_per > 0 ? (unsigned long)cfg_aud_per : 200;
+	unsigned long buf = cfg_aud_buf > 0 ? (unsigned long)cfg_aud_buf : 1600;
 	int dir = 0, rc;
 
 	rc = snd_pcm_open(&pcm, dev, PCM_PLAYBACK, 0x90000);
@@ -798,6 +842,9 @@ static void audio_open(unsigned core_rate)
 	g_stage_n = 0;
 	rs_acc = 0;
 	rs_prev[0] = rs_prev[1] = rs_cur[0] = rs_cur[1] = 0;
+	g_alsa_delay = 0;
+	g_aud_latch = 0;
+	g_aud_min = ~0UL;
 	g_arun = 1;
 	if(pthread_create(&g_athr, NULL, audio_thread, NULL) != 0) {
 		logf_("audio: thread failed, writing inline");
@@ -1192,6 +1239,61 @@ static size_t audio_batch_raw(const int16_t *d, size_t n)
 	pthread_cond_signal(&g_acv);
 	pthread_mutex_unlock(&g_amx);
 	return n;
+}
+
+/* Total frames already synthesized but not yet heard: the lock-free app ring
+ * plus the frames queued inside ALSA (sampled by the writer thread). The ALSA
+ * handle is not thread-safe, so g_alsa_delay is the only cross-thread ALSA
+ * datum and is a single aligned long. */
+static unsigned long audio_level_total(void)
+{
+	long dl = g_alsa_delay;
+	unsigned long ringv = g_rw - g_rr;
+	return ringv + (dl > 0 ? (unsigned long)dl : 0);
+}
+
+/* Report audio occupancy to cores that implement buffer-driven video
+ * frameskip (beetle-pce-fast). Called before retro_run(): the core samples
+ * this state at frame entry.
+ *
+ * The old implementation reported ring-only occupancy against a fixed 4096
+ * mark. The writer thread drains the ring into a 4096-frame ALSA buffer as
+ * fast as it can, so the ring sat below that mark almost every frame while
+ * ALSA still held ~80 ms of audio. beetle auto then skipped video nearly
+ * every frame (forcing one render only every FRAMESKIP_MAX=30), which looked
+ * like a slideshow even though sound stayed smooth. Report the real total
+ * buffer with low/high hysteresis instead. */
+static void audio_report_status(void)
+{
+#if defined(RETRO_ENVIRONMENT_SET_AUDIO_BUFFER_STATUS_CALLBACK)
+	unsigned long level, cap;
+	if(!g_audstat_cb) return;
+	if(cfg_pce_half) {
+		/* Fixed alternate-frame presentation: with FRAMESKIP_MAX=1 the core
+		 * skips one frame, renders the next, every time. Audio is still
+		 * synthesized on both frames, so sound stays continuous at native
+		 * cadence while the panel gets a steady 30 fps. */
+		g_aud_und++;
+		g_audstat_cb(true, 0, true);
+		return;
+	}
+	if(!g_pcm || !g_arun) { g_audstat_cb(false, 0, false); return; }
+	level = audio_level_total();
+	if(level < g_aud_min) g_aud_min = level;
+
+	if(g_aud_latch) {
+		if(level >= g_aud_high) g_aud_latch = 0;
+		else { g_aud_latch = 1; g_aud_und++; }
+	} else if(level <= g_aud_low) {
+		g_aud_latch = 1;
+		g_aud_und++;
+	}
+
+	cap = RING_F + (cfg_aud_buf > 0 ? (unsigned long)cfg_aud_buf : 1600UL);
+	g_audstat_cb(true,
+	             (unsigned)(100u * level / cap),
+	             g_aud_latch ? true : false);
+#endif
 }
 
 static void audio_sample(int16_t l, int16_t r)
@@ -1745,7 +1847,12 @@ static bool env_cb(unsigned cmd, void *data)
 			const char *key = ((struct retro_variable *)data)->key;
 			if(key && !strcasecmp(key, "gambatte_gb_colorization"))
 				((struct retro_variable *)data)->value = cfg_palette;
-			else
+			else if(key && !strcmp(key, "pce_fast_frameskip")) {
+				static const char *const fsmode[3] = { "off", "auto", "manual" };
+				int m = cfg_core_fskip;
+				if(m < 0 || m > 2) m = 1;
+				((struct retro_variable *)data)->value = fsmode[m];
+			} else
 				((struct retro_variable *)data)->value = NULL;
 		}
 		return true;
@@ -1755,6 +1862,14 @@ static bool env_cb(unsigned cmd, void *data)
 	case RETRO_ENVIRONMENT_GET_LANGUAGE:
 		if(data) *(unsigned *)data = RETRO_LANGUAGE_ENGLISH;
 		return true;
+#if defined(RETRO_ENVIRONMENT_SET_AUDIO_BUFFER_STATUS_CALLBACK)
+	case RETRO_ENVIRONMENT_SET_AUDIO_BUFFER_STATUS_CALLBACK:
+		g_audstat_cb = data
+			? ((const struct retro_audio_buffer_status_callback *)data)->callback
+			: NULL;
+		logf_("audstat: core buffer-status callback %s", data ? "registered" : "cleared");
+		return true;
+#endif
 	case RETRO_ENVIRONMENT_GET_LOG_INTERFACE:
 		return false;
 	case RETRO_ENVIRONMENT_GET_INPUT_BITMASKS:
@@ -1792,7 +1907,14 @@ static int dump_ppm(const char *rom, unsigned w, unsigned h)
 	fprintf(o, "P6\n%u %u\n255\n", w, h);
 	for(y = 0; y < h; y++)
 		for(x = 0; x < w; x++) {
-			uint32_t c = g_frame[(size_t)y * CORE_MAX_W + x];
+			uint32_t c;
+			if(g_src16_ok) {
+				uint16_t p16 = g_src16[(size_t)y * g_src16_pitch + x];
+				c = ((uint32_t)(p16 & 0xF800u) << 8) | ((uint32_t)(p16 & 0x07E0u) << 5) |
+				    ((uint32_t)(p16 & 0x001Fu) << 3);
+			} else {
+				c = g_frame[(size_t)y * CORE_MAX_W + x];
+			}
 			fputc((c >> 16) & 0xff, o);
 			fputc((c >> 8) & 0xff, o);
 			fputc(c & 0xff, o);
@@ -2022,7 +2144,73 @@ static void blit(void)
 		paint_border();
 		border_painted = 1;
 	}
-	for(y = 0; y < g_dh; y++) {
+	if(g_src16_ok) {
+		/* RGB565 direct from the core's surface: one pass, no intermediate
+		 * XRGB8888 copy. 1:1 is the common case and is a plain row copy on a
+		 * 16bpp panel or a tight 565->888 convert on a 32bpp panel. */
+		int one2one = (g_dw == (int)g_fw && g_dh == (int)g_fh);
+		for(y = 0; y < g_dh; y++) {
+			int dy = g_dy + y;
+			if(dy < 0 || dy >= g_fbh) continue;
+			if(one2one) {
+				const uint16_t *s = g_src16 + (size_t)y * g_src16_pitch;
+				if(g_fbbpp == 32) {
+					uint32_t *d = (uint32_t *)(g_fb + (size_t)dy * g_fbstride) + g_dx;
+					for(x = 0; x < g_dw; x++) {
+						uint32_t c16 = s[x];
+						d[x] = ((c16 & 0xF800u) << 8) | ((c16 & 0x07E0u) << 5) | ((c16 & 0x001Fu) << 3);
+					}
+				} else {
+					uint16_t *d = (uint16_t *)(g_fb + (size_t)dy * g_fbstride) + g_dx;
+					memcpy(d, s, (size_t)g_dw * 2);
+				}
+				continue;
+			}
+			{
+				int y0 = g_sy0[y], y1 = g_sy1[y];
+				const uint16_t *s0 = g_src16 + (size_t)y0 * g_src16_pitch;
+				uint32_t *r32 = (uint32_t *)(g_fb + (size_t)dy * g_fbstride);
+				uint16_t *r16 = (uint16_t *)r32;
+				for(x = 0; x < g_dw; x++) {
+					int x0 = g_sx0[x], x1 = g_sx1[x];
+					uint32_t v;
+					if(x1 - x0 == 1 && y1 - y0 == 1) {
+						v = s0[x0];
+					} else if(x1 - x0 == 1 && y1 - y0 == 2) {
+						uint32_t a = s0[x0], b = s0[g_src16_pitch + x0];
+						v = (a & b) + (((a ^ b) & 0xF7DEu) >> 1);
+					} else if(x1 - x0 == 2 && y1 - y0 == 1) {
+						uint32_t a = s0[x0], b = s0[x0 + 1];
+						v = (a & b) + (((a ^ b) & 0xF7DEu) >> 1);
+					} else if(x1 - x0 == 2 && y1 - y0 == 2) {
+						const uint16_t *s1 = s0 + g_src16_pitch;
+						uint32_t a = s0[x0], b = s0[x0 + 1], d = s1[x0], e = s1[x0 + 1];
+						uint32_t t0 = (a & b) + (((a ^ b) & 0xF7DEu) >> 1);
+						uint32_t t1 = (d & e) + (((d ^ e) & 0xF7DEu) >> 1);
+						v = (t0 & t1) + (((t0 ^ t1) & 0xF7DEu) >> 1);
+					} else {
+						uint32_t r = 0, g = 0, b = 0, n = 0;
+						for(yy = y0; yy < y1; yy++) {
+							const uint16_t *sr = g_src16 + (size_t)yy * g_src16_pitch;
+							for(xx = x0; xx < x1; xx++) {
+								uint32_t p = sr[xx];
+								r += (p >> 11) & 0x1f;
+								g += (p >> 5) & 0x3f;
+								b += p & 0x1f;
+								n++;
+							}
+						}
+						v = ((r / n) << 11) | ((g / n) << 5) | (b / n);
+					}
+					if(g_fbbpp == 32) {
+						r32[g_dx + x] = ((v & 0xF800u) << 8) | ((v & 0x07E0u) << 5) | ((v & 0x001Fu) << 3);
+					} else {
+						r16[g_dx + x] = (uint16_t)v;
+					}
+				}
+			}
+		}
+	} else for(y = 0; y < g_dh; y++) {
 		int dy = g_dy + y;
 		int y0 = g_sy0[y], y1 = g_sy1[y];
 		if(dy < 0 || dy >= g_fbh) continue;
@@ -2124,6 +2312,7 @@ static void pattern_fill(unsigned w, unsigned h)
 	for(y = h / 2 - 1; y <= h / 2 + 1; y++)
 		for(x = w / 4; x < w * 3 / 4; x++) g_frame[(size_t)y * CORE_MAX_W + x] = 0xffff00;
 	g_fw = w; g_fh = h; g_have_frame = 1;
+	g_src16_ok = 0;
 }
 
 /* ---------- save ram ---------- */
@@ -2605,7 +2794,7 @@ int main(int argc, char **argv)
 	cfg_adc_inv = cfg_get("adcinv", 0);
 	cfg_adc_min = cfg_get("adcmin", 200);
 	cfg_adc_max = cfg_get("adcmax", 4000);
-	cfg_boost_pct = cfg_get("boost", 300);
+	cfg_boost_pct = cfg_get("boost", 500);
 	cfg_wheel_auto = cfg_get("wheelauto", 1);
 	cfg_adc_span = cfg_get("adcspan", 80);
 	if(cfg_boost_pct < 100) cfg_boost_pct = 100;
@@ -2616,6 +2805,38 @@ int main(int argc, char **argv)
 	      cfg_wheel, cfg_wheel_auto, cfg_adc_inv, cfg_adc_min, cfg_adc_max,
 	      cfg_adc_span, cfg_boost_pct, cfg_adc_path);
 	cfg_skip = cfg_get("frameskip", 0);
+	/* PCE on ARM926 runs near its budget and spikes; give its ALSA ring more
+	 * headroom by default. Other cores stay on the stock low-latency values.
+	 * audperiod/audbuf in retro.cfg override for any core. */
+	cfg_aud_per = cfg_get("audperiod", strcmp(CORE_NAME, "PCE") == 0 ? 1024 : 0);
+	cfg_aud_buf = cfg_get("audbuf", strcmp(CORE_NAME, "PCE") == 0 ? 4096 : 0);
+	if(cfg_aud_per < 0 || cfg_aud_per > 16384) cfg_aud_per = 0;
+	if(cfg_aud_buf < 0 || cfg_aud_buf > 131072) cfg_aud_buf = 0;
+	if(cfg_aud_buf && cfg_aud_per && cfg_aud_buf < cfg_aud_per * 2)
+		cfg_aud_buf = cfg_aud_per * 4;
+	cfg_core_fskip = cfg_get("coreframeskip", strcmp(CORE_NAME, "PCE") == 0 ? 1 : 0);
+	if(cfg_core_fskip < 0 || cfg_core_fskip > 2) cfg_core_fskip = 1;
+	/* PCE screen_update write costs ~6.7 ms per presented frame, so a full
+	 * 60 Hz present path cannot fit the 16.7 ms frame budget on ARM926.
+	 * Deterministic alternate-frame rendering (core frameskip max 1) keeps
+	 * emulation, input and audio at 59.82 Hz while presenting a steady 30 fps
+	 * and leaves CPU headroom, instead of oscillating between "render all"
+	 * (below real time, audio buffer drains) and "skip half" (recovers). */
+	cfg_pce_half = cfg_get("pcehalf", strcmp(CORE_NAME, "PCE") == 0 ? 1 : 0);
+	if(cfg_pce_half) cfg_pce_half = 1;
+	/* audunder = optional explicit LOW watermark in output frames for the
+	 * total (ring+ALSA) buffer. 0/absent = one ALSA period; the release mark
+	 * adds two periods of hysteresis so skip state does not chatter. */
+	cfg_aud_under = cfg_get("audunder", 0);
+	if(cfg_aud_under < 0 || cfg_aud_under > (int)RING_F) cfg_aud_under = 0;
+	{
+		unsigned long per = cfg_aud_per > 0 ? (unsigned long)cfg_aud_per
+			: (strcmp(CORE_NAME, "PCE") == 0 ? 1024UL : 200UL);
+		g_aud_low  = cfg_aud_under > 0 ? (unsigned long)cfg_aud_under : per;
+		g_aud_high = g_aud_low + per * 2;
+		if(g_aud_high <= g_aud_low) g_aud_high = g_aud_low * 3;
+		g_aud_min = ~0UL;
+	}
 	cfg_rate = cfg_get("rate", 0);
 	cfg_fps = cfg_get("fps", 0);
 	cfg_stretch = cfg_get("stretch", 0);
@@ -2636,6 +2857,9 @@ int main(int argc, char **argv)
 	logf_("cfg: audio=%d vol=%d rate=%d frameskip=%d fps=%d stretch=%d view=%s scale=%d border=%s cgb=%d palette=%s xoff=%d yoff=%d",
 	      cfg_audio, cfg_vol, cfg_rate, cfg_skip, cfg_fps, cfg_stretch, cfg_view,
 	      g_scale, cfg_border, cfg_cgb, cfg_palette, g_xoff, g_yoff);
+	logf_("audskip: core=%d low=%lu high=%lu per=%d buf=%d undercfg=%d half=%d",
+	      cfg_core_fskip, g_aud_low, g_aud_high, cfg_aud_per, cfg_aud_buf,
+	      cfg_aud_under, cfg_pce_half);
 	logf_("keys: btn1=%d btn2=%d start=%d up=%d down=%d left=%d right=%d dpadmin=%d dpadlr=%d selmode=%d",
 	      g_map[PK_BTN1], g_map[PK_BTN2], g_map[PK_START], g_map[PK_UP], g_map[PK_DOWN],
 	      g_map[PK_LEFT], g_map[PK_RIGHT], g_dpadmin, g_dpdlr, g_selmode);
@@ -2685,11 +2909,14 @@ int main(int argc, char **argv)
 	/* ---------- interactive ---------- */
 	{
 		double frame_ms, acc, t0, lastsave, worst = 0, worst_blit = 0;
+		double run_sum = 0, blit_sum = 0;
 		unsigned long nfr = 0, skipped = 0;
+		unsigned long pvf = 0, pvn = 0, pbs = 0, pu = 0;
 		int skip = 0;
 		char lb[128];
 
 		if(fb_open() != 0) { fprintf(stderr, "no framebuffer\n"); logline("fb open failed"); return 8; }
+		logf_("fb: %dx%d bpp=%d stride=%d", g_fbw, g_fbh, g_fbbpp, g_fbstride);
 		g_infd = open("/dev/input/event0", O_RDONLY | O_NONBLOCK);
 		keys_baseline();
 		layout();
@@ -2729,6 +2956,8 @@ int main(int argc, char **argv)
 				}
 
 				run_start = (int64_t)now_ms();
+				g_vid_new = 0;
+				audio_report_status();
 				retro_run();
 				g_latch = 0;      /* one frame of contact is enough */
 				if(g_state_req) {
@@ -2739,30 +2968,50 @@ int main(int argc, char **argv)
 				}
 				t1 = now_ms();
 				nfr++;
+				run_sum += t1 - run_start;
 				if(t1 - run_start > worst) worst = t1 - run_start;
 
 				{
 					double b0 = now_ms(), bd;
-					if(!cfg_skip || (nfr % (unsigned long)(cfg_skip + 1)) == 0) {
-						layout_if_needed();
+					int draw_due = (!cfg_skip || (nfr % (unsigned long)(cfg_skip + 1)) == 0);
+					layout_if_needed();
+					/* No fresh frame from the core and no OSD active: the panel
+					 * already shows this picture, so skip the upscale/convert and
+					 * the screen update write. While an OSD bar is up, keep the
+					 * normal path so it is painted and later erased by a full blit. */
+					if(draw_due && (g_vid_new || g_osd_frames > 0)) {
 						blit();
-					} else skipped++;
-					osd_draw();
+						osd_draw();
+					} else {
+						if(!draw_due) skipped++;
+						if(draw_due && !g_vid_new && g_osd_frames <= 0) g_blit_skip++;
+						osd_draw();
+					}
 					bd = now_ms() - b0;
+					blit_sum += bd;
 					if(bd > worst_blit) worst_blit = bd;
 				}
 
 				/* keep a per-run perf trail in log.txt so input lag can be
 				 * traced to a core-limited or a blit-limited frame rate */
 				if((nfr % 120) == 0) {
-					char pb[160];
+					char pb[320];
+					unsigned long dvf = g_vid_frames - pvf;
+					unsigned long dvn = g_vid_null - pvn;
+					unsigned long dbs = g_blit_skip - pbs;
+					unsigned long du  = g_aud_und - pu;
+					unsigned long alast = audio_level_total();
+					unsigned long amin = (g_aud_min == ~0UL) ? 0UL : g_aud_min;
 					snprintf(pb, sizeof(pb),
-					         "perf n=%lu fps=%.1f core=%.1fms worst=%.1fms blit=%.1fms joy=%04x",
+					         "perf n=%lu fps=%.1f avg=%.1fms run=%.1fms max=%.1fms avgblit=%.1fms bmax=%.1fms joy=%04x vid=%lu vnull=%lu bskip=%lu und=%lu aud=%lu/%lu",
 					         nfr, nfr * 1000.0 / (now_ms() - t0),
-					         (now_ms() - t0) / (double)nfr, worst, worst_blit,
-					         (unsigned)g_joy);
+					         (now_ms() - t0) / (double)nfr, run_sum / 120.0, worst, blit_sum / 120.0,
+					         worst_blit, (unsigned)g_joy, dvf, dvn, dbs, du, alast, amin);
 					logline(pb);
-					worst = 0; worst_blit = 0;
+					pvf = g_vid_frames; pvn = g_vid_null;
+					pbs = g_blit_skip;  pu = g_aud_und;
+					g_aud_min = ~0UL;
+					worst = 0; worst_blit = 0; run_sum = 0; blit_sum = 0;
 				}
 
 				/* No adaptive downclock: halving the cadence also halves the

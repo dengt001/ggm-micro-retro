@@ -2,6 +2,19 @@
 
 本项目变更按里程碑组织；设备二进制哈希、写前备份与真机结论以 `docs/当前状态-STATUS.md` 为准。
 
+## 未发布（master，2026-12-18）：NGP / PCE 核心接入 + PCE 音频/帧率调优 + ext4 修复
+
+- **NGP/NGPC（RACE 核心，`ngpapp_arm`）**：菜单新增 NGP 分组与第三核心路由，支持 `.ngp/.ngc/.npc`；测试 ROM 真机验证正常（含即时存档），后续按容量精简。
+- **PCE（beetle-pce-fast，`pceapp_arm`）**：菜单新增 PCE 分组与第四核心路由；核心固定 `2e08e70fdb558ad865b738d48ffab5b03c4716e7`，补丁 `pce-plain-info-data.patch`（无 GAME_INFO_EXT 时用 plain buffer）与 `pce-frameskip-cap.patch`；新增 `gbsrc/retro/build_pce_wheel.sh`、`pce_sources.mk`。真机 6 个测试 ROM 可进可玩。
+- **PCE 声音卡顿根因 1（水位误报）**：旧前端只统计应用 ring 水位、未计 ALSA 已排队延迟；音频线程把 ring 抽空后核心几乎每帧误判 underrun，按 `FRAMESKIP_MAX=30` 连续跳渲染（最差 30 帧画 1 帧），声音连续但画面成幻灯片。改为 **ring + ALSA `snd_pcm_delay` 总水位 + 低/高迟滞**（`audperiod=1024`、`audbuf=4096`、可选 `audunder`），并补 `stub_alsa.c` 的 `snd_pcm_delay` 桩以支持 x86 冒烟。
+- **PCE 画面优化**：`video_refresh` 对 RGB565 核心保留源指针，`blit()` 单遍直写 framebuffer（去掉 RGB565→XRGB8888→RGB565 两次转换），前端由 `-Os` 改 `-O2`。设备 recovery 无头 300 帧基准（同环境）：`invaders 68→95fps`、`sokoban 61→82`、`breakin 56→67`、`gradius 72→103`、`bonk 41→95`、`jchan 75→96`。
+- **PCE 声音周期性卡顿根因 2（屏幕刷新开销）**：微基准实测 `/sys/kernel/screen_update/update` 每次写入 **6.7ms（其中 CPU 5.3ms）**，RGB565→32bpp 写屏仅 1.25ms；PCE 仿真约 10–12ms，满帧呈现总耗时超过 60Hz 的 16.7ms 预算，自动跳帧会在“全帧→掉速→音频缓冲耗尽→跳帧回血→再全帧”间震荡，听感为每 4–5 秒卡一下。新增 `pcehalf`（PCE 默认 `1`）配合 `FRAMESKIP_MAX=1`：**固定每两帧渲染/刷新一帧**，游戏逻辑、按键与音频仍按 59.82Hz 连续运行，屏幕稳定 30fps，CPU 留出余量；真机 recovery 实测 `fps=59.5–59.7`、`run≈9.7ms`、`avgblit≈3.4ms`。
+- **最终真机结论（2026-12-18）**：`pceapp_arm` `7187f7d81bc3cab278c7e0b35b25360e2d1070e99378b8c2b8aa0b59eb392f92`（2,954,076B），用户确认声音连续流畅、画面仅极轻微掉帧；旧版自动备份于 `backups/hotfix-20261218-123259/`。
+- **NAND ext4 损坏修复**：某次部署后“logo→黑屏→logo”循环定位为 `/dev/nande`（rootfs_data，挂载为 `/mnt/UDISK/system`）ext4 journal 需 recovery 且 `retro/log` 下两个坏 inode；先做完整文件级备份（71 文件、35,991,353 字节、`READ_ERRORS=0`），再用原厂 rootfs squashfs 内 `e2fsck 1.44.5` 修复并复核关键二进制 SHA 未变；正常冷启动恢复。
+- **日志与调试**：启动新增 `audskip: core=.. low=.. high=.. per=.. buf=.. undercfg=.. half=..`、`fb: WxH bpp=.. stride=..`；`perf` 行新增 `avg/run/max/avgblit/bmax/vid/vnull/bskip/und/aud=last/min`，用于区分核心仿真、写屏、刷新与音频水位。
+- **配置/默认值**：新增 `coreframeskip`（PCE 默认 1=auto）、`audperiod`/`audbuf`（PCE 默认 1024/4096）、`audunder`、`pcehalf`；代码 `boost` 默认改为 500%（设备 `retro.cfg` 仍显式 `boost=300`，本次未改音量）。
+- **文档/构建**：新增 `docs/PCE移植与性能调优-20261218.md`；补入 `build_pce_wheel.sh`、`build_ngp_wheel.sh`、`build_menu.sh`、`pce_sources.mk`、`patches/` 以及 `tools/{pce,ngp}_x86_smoke.sh`、`tools/menu_scan_smoke.sh`、`deploy/app_boot_fast.sh`。
+
 ## 未发布（master，2026-12-16）：即时存档真机闭环 + 公开刷机指南
 
 - **即时存档（#23，提交 `7c492f6`，`gbsrc/retro/retroapp.c` +220 行）**：

@@ -1,9 +1,9 @@
-# Game Gear Micro 自制 GB/GBC 模拟器与刷机工具链
+# Game Gear Micro 自制多机种模拟器与刷机工具链
 
 在红色版 **SEGA Game Gear Micro**（全志 F1C100s / sun3iw1p1，Linux 3.10.65，ARMv5TE，musl 静态用户态）上运行的自研 framebuffer 菜单 + libretro 模拟器前端，以及配套的 FEL 刷机、备份、ROM 打包和设备运维脚本。
 
-> **当前 master（2026-12-16）：即时存档已真机存读验证（提交 `7c492f6`，试验二进制 `964db779…`，尚未单独发 Release）。**
-> 最新 Release 为 **v0.10.0**（SELECT 短按 chord，二进制 `ff19d616…`）；声音验收基线为 v0.9.0 `aa6c702d…`。
+> **当前 master（2026-12-18）：GB/GBC、FC、NGP、PCE 四套核心已接入，PCE 音频/帧率调优真机闭环。**
+> 最新 Release 仍为 **v0.10.0**（SELECT 短按 chord）；PCE 最新真机二进制 `7187f7d8…`（尚未单独发 Release）。
 > **刷机 / 更新 / 回滚请看 [`docs/刷机指南-FLASH.md`](docs/刷机指南-FLASH.md)。**
 
 ---
@@ -12,21 +12,23 @@
 
 | 平台 | 状态 | 说明 |
 | --- | --- | --- |
-| **GB / GBC** | ✅ 主线，可玩 | 声音、软件音量滚轮、画面 fit/1:1、外框、调色盘菜单、存档均已落地或部分落地 |
-| **FC（NES）** | ⏸ 冻结，仅保留 2 个 ROM | 马里奥 + 魂斗罗；标题/菜单切换慢、nesapp 未移植声音方案，暂不投入 |
+| **GB / GBC** | ✅ 主线，可玩 | Gambatte 核心；声音、软件音量滚轮、画面 fit/1:1、外框、调色盘菜单、即时存档均已落地 |
+| **FC（NES）** | ✅ 可玩（精简保留） | QuickNES 核心；2026-12 修复声音与中文改版兼容，当前仅留少量测试 ROM |
+| **NGP / NGPC** | ✅ 可玩（测试阶段） | RACE 核心；当前仅留少量测试 ROM，文档与清单待补 |
+| **PCE（PC Engine）** | ✅ 可玩（30fps 隔帧呈现） | beetle-pce-fast 核心；声音连续，画面稳定 30fps（受屏幕刷新固定 6.7ms 开销限制），详见 `docs/PCE移植与性能调优-20261218.md` |
 | **MD / SMS** | ❌ 已移除 | 缩放/兼容/性能不理想，ROM 与核心不再随包维护 |
 
 设备 NAND 空间紧张（约 23MB 分区，给存档留余量），不常用 ROM 与旧二进制一律留本地备份、不长期占用设备。
 
 ### 已完成能力
 
-- 自研图形菜单（按键音、游戏列表、设置页），`names.txt` 驱动显示名。
-- GB/GBC 核心使用 [Gambatte](https://github.com/libretro/gambatte-libretro)（libretro 接口，预编译目标文件链接）。
-- 画面：`view=fit` 自动适配居中 / `view=100` 原始 1:1；外框 `border=on/off`；菜单可视化写入 `retro.cfg`，不是刷机写死。
-- GB 调色：GRAY / GREEN / AUTO / CUSTOM 等档位，菜单实时切换（#29 链路已通，色值仍在对照官方 `.pal` 微调）。
-- **声音（关键）**：见下文「音频方案与坑」。
-- 开机引导：`/app` 包装脚本 + `boot.delay`（当前 10 秒窗口），窗口内无按键才进入自制菜单；按键旁路检测（C 版 bootshim）为待办。
-- FEL recovery 下整分区备份、存档单独备份、增量推送、回读 SHA 校验、旧二进制先拉回本地再清理。
+- 自研图形菜单（按键音、游戏列表、设置页），`names.txt` 驱动显示名；支持 `fc/gb/gbc/ngp/pce` 分组。
+- 核心：Gambatte（GB/GBC）、QuickNES（FC）、RACE（NGP）、beetle-pce-fast（PCE），均为 libretro 接口。
+- 画面：`view=fit` 自动适配居中 / `view=100` 原始 1:1；外框 `border=on/off`；菜单可视化写入 `retro.cfg`，不是刷机写死；RGB565 核心直写 framebuffer。
+- GB 调色：GRAY / GREEN / AUTO / CUSTOM 等档位，菜单实时切换（色值仍在对照官方 `.pal` 微调）。
+- **声音（关键）**：见下文「音频方案与坑」；PCE 已接通核心音频水位回调与 ALSA 延迟统计，满速稳压。
+- 开机引导：`/app` 包装脚本 + `boot.delay`；当前为快速 boot wrapper v4；按键旁路检测（C 版 bootshim）为待办。
+- 即时存档：GB/GBC 与 PCE 等已支持 `retro_serialize` 的核心里程碑验证；FEL recovery 下整分区备份、存档单独备份、增量推送、回读 SHA 校验、旧二进制先拉回本地再清理。
 
 ### 界面预览
 
@@ -45,7 +47,10 @@
 
 ```
 gbsrc/retro/            自研前端 retroapp.c、菜单/输入/音频/视频/配置，及各构建脚本
-  build_wheel.sh        当前声音+滚轮版本的构建脚本（STOCK_ALIGN + STOCK_NOMIX）
+  build_wheel.sh        GB/GBC 声音+滚轮版本的构建脚本（STOCK_ALIGN + STOCK_NOMIX）
+  build_pce_wheel.sh    PCE (beetle-pce-fast) 构建脚本
+  build_ngp_wheel.sh    NGP (RACE) 构建脚本
+  patches/              核心补丁（plain info->data、PCE 跳帧上限等）
   build_cores.sh        全功能核心构建（不带 STOCK 宏）
   build_stocknomix.sh   仅“不碰 mixer”出声验证版
 tools/                  Windows 侧通过 FEL/RNDIS/SSH 运维设备的 Python/Batch 脚本
@@ -155,8 +160,14 @@ menurepeat=0      # 启动器侧键，由 menulauncher 解析
 wheel=1           # 启用音量轮线程
 wheelauto=1       # 自动学习本次行程的 ADC min/max
 adcinv=1          # 方向反转（本机物理方向需要）
-boost=300         # 最大数字增益百分比（300 = 3x，带削波钳制）
+boost=300         # 设备当前显式值；代码默认已改为 500（500 = 5x，带削波钳制）
 # 可选手动标定：adcmin=.. adcmax=.. adcspan=80 adcpath=/sys/devices/soc/1c24800.tp_adc/value
+
+# —— PCE 性能/音频（详见 docs/PCE移植与性能调优-20261218.md）——
+coreframeskip=1   # PCE 默认 auto；最多隔帧跳 1 帧
+pcehalf=1         # PCE 默认固定隔帧出画：59.82Hz 逻辑/音频，30fps 屏幕刷新
+audperiod=1024    # PCE 默认 ALSA period
+audbuf=4096       # PCE 默认 ALSA 缓冲帧数
 ```
 
 运行期每秒覆盖写 `retro/wheel.txt`（`raw/lo/hi/span/ready/x/gq/inv/boost/auto`），FEL 拉取即可免重编标定方向与行程。
@@ -168,7 +179,7 @@ roms/gbc/gbc_zelda_dx.gbc.gz=Zelda: Link's Awakening DX
 roms/gb/gb_dkong.gb.gz=Donkey Kong
 ```
 
-> 菜单不支持中文显示名；ROM 文件按 `roms/<gb|gbc|fc>/<ascii-slug>.<ext>.gz` 存放。
+> 菜单不支持中文显示名；ROM 文件按 `roms/<fc|gb|gbc|ngp|pce>/<ascii-slug>.<ext>.gz` 存放。
 
 ### 按键、SELECT 合成与退出组合
 
@@ -188,6 +199,7 @@ roms/gb/gb_dkong.gb.gz=Donkey Kong
 - 音量滚轮是接在 TouchPanel ADC 分压脚上的电阻滚轮，轮询
   `/sys/devices/soc/1c24800.tp_adc/value`（与原厂同一节点，原厂在内核 DMA 中断里写 codec 音量寄存器）；
 - v5 使用运行期自动量程学习 + 线性增益 + 方向反转 + 最大 300% 钳制，真机验收无破音、方向正确。
+- PCE 额外接入核心 `SET_AUDIO_BUFFER_STATUS_CALLBACK` 与 `snd_pcm_delay` 总水位统计；固定隔帧出画避免缓冲震荡（详见 `docs/PCE移植与性能调优-20261218.md`）。
 
 已验证的死路（详见 `docs/声音问题移交-20261215.md` 与 `docs/当前状态-STATUS.md`）：
 全量 mixer 路由重写、`hw:0/1/2` 与 `default/plughw`、44.1/48/32k 与重采样、gpio128 功放脚、
@@ -199,6 +211,7 @@ roms/gb/gb_dkong.gb.gz=Donkey Kong
 
 - [`docs/FEL连接与刷机SOP.md`](docs/FEL连接与刷机SOP.md)：进 FEL、引导、RNDIS、挂载、备份/推送/回滚/重启全流程与实测哈希。
 - [`docs/CONFIGURATION.md`](docs/CONFIGURATION.md)：物理键位、SELECT 合成手势、退出组合与全部 `retro.cfg` 配置项。
+- [`docs/PCE移植与性能调优-20261218.md`](docs/PCE移植与性能调优-20261218.md)：PCE 接入、音频水位根因、屏幕刷新开销实测、固定隔帧方案与 NAND ext4 修复记录。
 - [`docs/当前状态-STATUS.md`](docs/当前状态-STATUS.md)：接手第一文档，最新状态、版本哈希、备份位置、待办。
 - [`docs/声音问题移交-20261215.md`](docs/声音问题移交-20261215.md)：音频排障全记录（部分结论已被 STATUS 顶部与 v2→v5 时间线取代）。
 - [`docs/BUILD-WSL.md`](docs/BUILD-WSL.md)：WSL 环境、依赖包、locale/哈希说明、常见问题。
@@ -210,11 +223,11 @@ roms/gb/gb_dkong.gb.gz=Donkey Kong
 ## 8. 待办（Roadmap）
 
 - GB 调色板色值与官方 `.pal` 精确对齐（#29 链路已通，颜色待校准）。
-- 开机 10 秒窗口内按键留在原厂菜单的 C 版检测（#30 / #18），缩短“原厂 → 自制”等待。
-- SELECT 可视化配置（#13）：合成机制已具备（`STARTDIR/START/BOTH`），当前设备 `select=NONE`，待加入机内设置菜单并扩展更多组合；GB/GBC 即时存档（#23）。
+- 开机快速进入自制菜单剩余等待时间评估（#18）。
+- SELECT / 即时存档可视化配置（#13 / #36）：合成机制与 GB/GBC 单槽状态已具备，待做多槽、防透传与机内设置界面。
 - 正常系统内 RNDIS + dropbear 取证通道（#19，注意 USB gadget 要在 kill 原厂 app 之后再配置）。
+- NGP 部署文档与里程碑；PCE 音量基准/滚轮校准与更多 ROM 兼容性测试。
 - 构建脚本固定 `LC_ALL=C` + 显式 `sort`，消除跨 glibc 链接顺序差异（随下一次功能件上机验证）。
-- WSL 产物经 `/mnt/c` 交 Windows 工具推送；后续可评估 USB 透传后 WSL 直连设备。
 
 ---
 

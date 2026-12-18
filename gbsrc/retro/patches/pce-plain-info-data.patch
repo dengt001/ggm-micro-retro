@@ -1,0 +1,22 @@
+diff --git a/libretro.c b/libretro.c
+index f1655bc..b65f727 100644
+--- a/libretro.c
++++ b/libretro.c
+@@ -2197,6 +2197,17 @@ bool retro_load_game(const struct retro_game_info *info)
+       }
+    }
+ 
++   /* ggm-plain-info-data-fallback-pce
++    * Frontends without GET_GAME_INFO_EXT still provide the loaded
++    * content in the plain retro_game_info buffer. Use it instead of
++    * fopen()ing a virtual gz-stripped path that does not exist. */
++   if (content_data == NULL && info != NULL &&
++       info->data != NULL && info->size > 0)
++   {
++      content_data = (const uint8_t *)info->data;
++      content_size = info->size;
++   }
++
+    environ_cb(RETRO_ENVIRONMENT_SET_INPUT_DESCRIPTORS, desc);
+ 
+    check_variables(true);
